@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+use std::sync::Arc;
 
 use jazz_types::column_schema::{
     ColumnType as StorageColumnType, IndexSchema as StorageIndexSchema, IntegerKeyType, PrimaryKey,
@@ -129,6 +130,11 @@ pub const ACCOUNT_ROOTS_TABLE: &str = "__e2ee_account_roots";
 /// publication while [`RuntimeSchema`] is the derived, in-memory engine form.
 #[derive(Clone)]
 pub struct JazzSchema {
+    inner: Arc<JazzSchemaInner>,
+}
+
+#[derive(Clone)]
+struct JazzSchemaInner {
     public_schema: PublicSchema,
     runtime: RuntimeSchema,
     /// [`RuntimeSchema::version_id`] and [`RuntimeSchema::compatibility_id`]
@@ -148,15 +154,15 @@ struct SchemaIds {
 impl std::fmt::Debug for JazzSchema {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JazzSchema")
-            .field("public_schema", &self.public_schema)
-            .field("runtime", &self.runtime)
+            .field("public_schema", &self.inner.public_schema)
+            .field("runtime", &self.inner.runtime)
             .finish()
     }
 }
 
 impl PartialEq for JazzSchema {
     fn eq(&self, other: &Self) -> bool {
-        self.runtime == other.runtime
+        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.runtime == other.inner.runtime
     }
 }
 
@@ -173,24 +179,29 @@ impl JazzSchema {
 
     /// Structural catalogue payload, independent of the active permissions.
     pub fn without_permissions(&self) -> Self {
-        let mut schema = self.clone();
-        schema.ids = SchemaIds::default();
-        for table in schema.public_schema.values_mut() {
+        let mut inner = (*self.inner).clone();
+        inner.ids = SchemaIds::default();
+        for table in inner.public_schema.values_mut() {
             table.policies = Default::default();
         }
-        for table in &mut schema.runtime.tables {
+        for table in &mut inner.runtime.tables {
             table.read_policy = None;
             table.write_policies = Default::default();
         }
-        schema
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     /// Original lineage records may retain defaults, indexes and grants that a
     /// later deployment refreshed without changing the runtime version.
     #[doc(hidden)]
     pub fn has_same_lineage_structure(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return true;
+        }
         let normalize = |schema: &Self| {
-            let mut runtime = schema.runtime.clone();
+            let mut runtime = schema.inner.runtime.clone();
             for table in &mut runtime.tables {
                 table.read_policy = None;
                 table.write_policies = Default::default();
@@ -209,18 +220,23 @@ impl JazzSchema {
     /// Refresh non-identity metadata while retaining the selected grants.
     pub fn with_permissions_from(&self, selected: &Self) -> Self {
         assert_eq!(self.version_id(), selected.version_id());
-        let mut schema = self.clone();
-        schema.ids = SchemaIds::default();
-        for (name, table) in &mut schema.public_schema {
+        if Arc::ptr_eq(&self.inner, &selected.inner) {
+            return self.clone();
+        }
+        let mut inner = (*self.inner).clone();
+        inner.ids = SchemaIds::default();
+        for (name, table) in &mut inner.public_schema {
             table.policies = selected
+                .inner
                 .public_schema
                 .get(name)
                 .expect("same schema tables")
                 .policies
                 .clone();
         }
-        for table in &mut schema.runtime.tables {
+        for table in &mut inner.runtime.tables {
             let selected = selected
+                .inner
                 .runtime
                 .tables
                 .iter()
@@ -229,57 +245,73 @@ impl JazzSchema {
             table.read_policy = selected.read_policy.clone();
             table.write_policies = selected.write_policies.clone();
         }
-        schema
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     /// Return the developer-authored public schema retained for persistence.
     pub fn public_schema(&self) -> &PublicSchema {
-        &self.public_schema
+        &self.inner.public_schema
     }
 
     /// Return the compiled application tables used by the runtime.
     pub fn tables(&self) -> &[TableSchema] {
-        &self.runtime.tables
+        &self.inner.runtime.tables
     }
 
     #[doc(hidden)]
     pub fn from_runtime(public_schema: PublicSchema, runtime: RuntimeSchema) -> Self {
         Self {
-            public_schema,
-            runtime,
-            ids: SchemaIds::default(),
+            inner: Arc::new(JazzSchemaInner {
+                public_schema,
+                runtime,
+                ids: SchemaIds::default(),
+            }),
         }
     }
 
     #[doc(hidden)]
     pub fn runtime(&self) -> &RuntimeSchema {
-        &self.runtime
+        &self.inner.runtime
     }
 
     /// [`RuntimeSchema::version_id`], computed once per schema.
     pub fn version_id(&self) -> SchemaVersionId {
-        *self.ids.version.get_or_init(|| self.runtime.version_id())
+        *self
+            .inner
+            .ids
+            .version
+            .get_or_init(|| self.inner.runtime.version_id())
     }
 
     /// [`RuntimeSchema::compatibility_id`], computed once per schema.
     pub fn compatibility_id(&self) -> SchemaVersionId {
         *self
+            .inner
             .ids
             .compatibility
-            .get_or_init(|| self.runtime.compatibility_id())
+            .get_or_init(|| self.inner.runtime.compatibility_id())
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn runtime_mut_for_testing(&mut self) -> &mut RuntimeSchema {
-        self.ids = SchemaIds::default();
-        &mut self.runtime
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.ids = SchemaIds::default();
+        &mut inner.runtime
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn ptr_eq_for_testing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     #[cfg(test)]
     #[doc(hidden)]
     pub fn into_runtime(self) -> RuntimeSchema {
-        self.runtime
+        Arc::unwrap_or_clone(self.inner).runtime
     }
 
     /// Construct a compiled schema for internal engine tests whose tables
@@ -294,7 +326,7 @@ impl Deref for JazzSchema {
     type Target = RuntimeSchema;
 
     fn deref(&self) -> &Self::Target {
-        &self.runtime
+        &self.inner.runtime
     }
 }
 

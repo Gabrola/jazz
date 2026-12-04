@@ -244,37 +244,564 @@ pub struct CatalogueChange {
 pub fn canonical_json<T: Serialize + DeserializeOwned + PartialEq>(
     value: &T,
 ) -> Result<String, Error> {
-    fn sorted(value: serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let entries: BTreeMap<String, serde_json::Value> =
-                    map.into_iter().map(|(k, v)| (k, sorted(v))).collect();
-                serde_json::Value::Object(entries.into_iter().collect())
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.into_iter().map(sorted).collect())
-            }
-            other => other,
-        }
-    }
-    let encoded = serde_json::to_value(value).map(sorted).and_then(|value| {
-        let text = serde_json::to_string(&value)?;
-        Ok((value, text))
-    });
-    let (encoded, text) = encoded.map_err(|error| {
-        Error::new(
-            ErrorCode::Storage,
-            format!("encoding a catalogue definition: {error}"),
-        )
-    })?;
-    if serde_json::from_value::<T>(encoded).ok().as_ref() != Some(value) {
-        return Err(Error::new(
+    let mut out = Vec::new();
+    match value.serialize(CanonicalJsonSerializer { out: &mut out }) {
+        Ok(()) => String::from_utf8(out).map_err(|error| {
+            Error::new(
+                ErrorCode::Storage,
+                format!("encoding a catalogue definition: {error}"),
+            )
+        }),
+        Err(CanonicalJsonError::NonFiniteFloat) => Err(Error::new(
             ErrorCode::Schema,
             "a catalogue definition does not survive JSON exactly; non-finite doubles \
              (NaN, infinity) in defaults are not supported yet",
-        ));
+        )),
+        Err(CanonicalJsonError::Message(message)) => Err(Error::new(
+            ErrorCode::Storage,
+            format!("encoding a catalogue definition: {message}"),
+        )),
     }
-    Ok(text)
+}
+
+#[derive(Debug)]
+enum CanonicalJsonError {
+    NonFiniteFloat,
+    Message(String),
+}
+
+impl std::fmt::Display for CanonicalJsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFiniteFloat => f.write_str("non-finite float"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CanonicalJsonError {}
+
+impl serde::ser::Error for CanonicalJsonError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self::Message(msg.to_string())
+    }
+}
+
+fn write_json_primitive<T: Serialize>(
+    out: &mut Vec<u8>,
+    value: &T,
+) -> Result<(), CanonicalJsonError> {
+    serde_json::to_writer(out, value).map_err(|e| CanonicalJsonError::Message(e.to_string()))
+}
+
+struct CanonicalJsonSerializer<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+struct CanonicalSeq<'a> {
+    out: &'a mut Vec<u8>,
+    first: bool,
+    close: &'static [u8],
+}
+
+impl CanonicalSeq<'_> {
+    fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), CanonicalJsonError> {
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        value.serialize(CanonicalJsonSerializer { out: self.out })
+    }
+
+    fn finish(self) -> Result<(), CanonicalJsonError> {
+        self.out.extend_from_slice(self.close);
+        Ok(())
+    }
+}
+
+struct CanonicalMap<'a> {
+    out: &'a mut Vec<u8>,
+    entries: BTreeMap<String, Vec<u8>>,
+    next_key: Option<String>,
+    close: &'static [u8],
+}
+
+impl CanonicalMap<'_> {
+    fn finish(self) -> Result<(), CanonicalJsonError> {
+        self.out.push(b'{');
+        for (index, (key, value)) in self.entries.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            write_json_primitive(self.out, &key)?;
+            self.out.push(b':');
+            self.out.extend_from_slice(&value);
+        }
+        self.out.extend_from_slice(self.close);
+        Ok(())
+    }
+}
+
+struct MapKeySerializer;
+
+impl serde::Serializer for MapKeySerializer {
+    type Ok = String;
+    type Error = CanonicalJsonError;
+    type SerializeSeq = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeTuple = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeTupleStruct = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeTupleVariant = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeMap = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeStruct = serde::ser::Impossible<String, CanonicalJsonError>;
+    type SerializeStructVariant = serde::ser::Impossible<String, CanonicalJsonError>;
+
+    fn serialize_bool(self, _v: bool) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_i8(self, v: i8) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_i16(self, v: i16) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_i32(self, v: i32) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_i64(self, v: i64) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_i128(self, v: i128) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u8(self, v: u8) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u16(self, v: u16) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u32(self, v: u32) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u64(self, v: u64) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u128(self, v: u128) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_f32(self, _v: f32) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_f64(self, _v: f64) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_char(self, v: char) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_string())
+    }
+    fn serialize_str(self, v: &str) -> Result<String, CanonicalJsonError> {
+        Ok(v.to_owned())
+    }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_none(self) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_some<T: ?Sized + Serialize>(
+        self,
+        _value: &T,
+    ) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_unit(self) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<String, CanonicalJsonError> {
+        Ok(variant.to_owned())
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<String, CanonicalJsonError> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _value: &T,
+    ) -> Result<String, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, CanonicalJsonError> {
+        Err(CanonicalJsonError::Message("key must be a string".into()))
+    }
+}
+
+impl<'a> serde::Serializer for CanonicalJsonSerializer<'a> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    type SerializeSeq = CanonicalSeq<'a>;
+    type SerializeTuple = CanonicalSeq<'a>;
+    type SerializeTupleStruct = CanonicalSeq<'a>;
+    type SerializeTupleVariant = CanonicalSeq<'a>;
+    type SerializeMap = CanonicalMap<'a>;
+    type SerializeStruct = CanonicalMap<'a>;
+    type SerializeStructVariant = CanonicalMap<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), CanonicalJsonError> {
+        self.out
+            .extend_from_slice(if v { b"true" } else { b"false" });
+        Ok(())
+    }
+    fn serialize_i8(self, v: i8) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), CanonicalJsonError> {
+        if !v.is_finite() {
+            return Err(CanonicalJsonError::NonFiniteFloat);
+        }
+        // Match `serde_json::to_value`, which widens `f32` to `f64`.
+        write_json_primitive(self.out, &f64::from(v))
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), CanonicalJsonError> {
+        if !v.is_finite() {
+            return Err(CanonicalJsonError::NonFiniteFloat);
+        }
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_char(self, v: char) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_str(self, v: &str) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &v)
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), CanonicalJsonError> {
+        self.out.push(b'[');
+        for (index, byte) in v.iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            write_json_primitive(self.out, byte)?;
+        }
+        self.out.push(b']');
+        Ok(())
+    }
+    fn serialize_none(self) -> Result<(), CanonicalJsonError> {
+        self.out.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), CanonicalJsonError> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), CanonicalJsonError> {
+        self.out.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), CanonicalJsonError> {
+        self.out.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<(), CanonicalJsonError> {
+        write_json_primitive(self.out, &variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        self.out.push(b'{');
+        write_json_primitive(self.out, &variant)?;
+        self.out.push(b':');
+        value.serialize(CanonicalJsonSerializer { out: self.out })?;
+        self.out.push(b'}');
+        Ok(())
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, CanonicalJsonError> {
+        self.out.push(b'[');
+        Ok(CanonicalSeq {
+            out: self.out,
+            first: true,
+            close: b"]",
+        })
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, CanonicalJsonError> {
+        self.out.push(b'[');
+        Ok(CanonicalSeq {
+            out: self.out,
+            first: true,
+            close: b"]",
+        })
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct, CanonicalJsonError> {
+        self.out.push(b'[');
+        Ok(CanonicalSeq {
+            out: self.out,
+            first: true,
+            close: b"]",
+        })
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, CanonicalJsonError> {
+        self.out.push(b'{');
+        write_json_primitive(self.out, &variant)?;
+        self.out.extend_from_slice(b":[");
+        Ok(CanonicalSeq {
+            out: self.out,
+            first: true,
+            close: b"]}",
+        })
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, CanonicalJsonError> {
+        Ok(CanonicalMap {
+            out: self.out,
+            entries: BTreeMap::new(),
+            next_key: None,
+            close: b"}",
+        })
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, CanonicalJsonError> {
+        Ok(CanonicalMap {
+            out: self.out,
+            entries: BTreeMap::new(),
+            next_key: None,
+            close: b"}",
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, CanonicalJsonError> {
+        self.out.push(b'{');
+        write_json_primitive(self.out, &variant)?;
+        self.out.push(b':');
+        Ok(CanonicalMap {
+            out: self.out,
+            entries: BTreeMap::new(),
+            next_key: None,
+            close: b"}}",
+        })
+    }
+}
+
+impl serde::ser::SerializeSeq for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_element<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        self.push(value)
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeTuple for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_element<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        self.push(value)
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        self.push(value)
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        self.push(value)
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeMap for CanonicalMap<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), CanonicalJsonError> {
+        self.next_key = Some(key.serialize(MapKeySerializer)?);
+        Ok(())
+    }
+    fn serialize_value<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        let key = self.next_key.take().ok_or_else(|| {
+            CanonicalJsonError::Message("serialize_value called before serialize_key".into())
+        })?;
+        let mut encoded = Vec::new();
+        value.serialize(CanonicalJsonSerializer { out: &mut encoded })?;
+        self.entries.insert(key, encoded);
+        Ok(())
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeStruct for CanonicalMap<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        let mut encoded = Vec::new();
+        value.serialize(CanonicalJsonSerializer { out: &mut encoded })?;
+        self.entries.insert(key.to_owned(), encoded);
+        Ok(())
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
+}
+
+impl serde::ser::SerializeStructVariant for CanonicalMap<'_> {
+    type Ok = ();
+    type Error = CanonicalJsonError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), CanonicalJsonError> {
+        let mut encoded = Vec::new();
+        value.serialize(CanonicalJsonSerializer { out: &mut encoded })?;
+        self.entries.insert(key.to_owned(), encoded);
+        Ok(())
+    }
+    fn end(self) -> Result<(), CanonicalJsonError> {
+        self.finish()
+    }
 }
 
 fn decode<T: DeserializeOwned>(def: &str, what: impl std::fmt::Display) -> Result<T, Error> {

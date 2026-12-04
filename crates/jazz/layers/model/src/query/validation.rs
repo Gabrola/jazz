@@ -353,6 +353,11 @@ fn validate_query(query: &Query, schema: &RuntimeSchema) -> Result<ValidatedQuer
     validate_query_with_schema_version(query, schema, schema_version)
 }
 
+fn validate_query_structure(query: &Query, schema: &RuntimeSchema) -> Result<(), QueryError> {
+    validate_query_impl(query, schema, RelationProjectionRole::Result, false)?;
+    Ok(())
+}
+
 fn validate_query_with_schema_version(
     query: &Query,
     schema: &RuntimeSchema,
@@ -470,7 +475,8 @@ fn validate_history_query(
     query: &Query,
     schema: &RuntimeSchema,
     role: RelationProjectionRole,
-) -> Result<ValidatedQueryCanonicalParts, QueryError> {
+    build_canonical: bool,
+) -> Result<Option<ValidatedQueryCanonicalParts>, QueryError> {
     let source_name = crate::schema::history::history_source_table(&query.table)
         .ok_or_else(|| QueryError::UnknownTable(query.table.clone()))?;
     let source = schema_table(schema, source_name)
@@ -524,7 +530,16 @@ fn validate_history_query(
     let table = history.table_schema();
     let mut schema = schema.clone();
     schema.tables.push(table);
-    validate_query_canonical_parts_as(query, &schema, role)
+    validate_query_impl(query, &schema, role, build_canonical)
+}
+
+fn validate_query_canonical_parts_as(
+    query: &Query,
+    schema: &RuntimeSchema,
+    role: RelationProjectionRole,
+) -> Result<ValidatedQueryCanonicalParts, QueryError> {
+    Ok(validate_query_impl(query, schema, role, true)?
+        .expect("canonical validation always returns canonical parts"))
 }
 
 fn validate_query_canonical_parts(
@@ -1137,11 +1152,12 @@ fn prepare_parameter_domain(
     Ok(params)
 }
 
-fn validate_query_canonical_parts_as(
+fn validate_query_impl(
     query: &Query,
     schema: &RuntimeSchema,
     role: RelationProjectionRole,
-) -> Result<ValidatedQueryCanonicalParts, QueryError> {
+    build_canonical: bool,
+) -> Result<Option<ValidatedQueryCanonicalParts>, QueryError> {
     if query.uses_history() && query.filters.iter().any(supplied_transaction_id) {
         return Err(QueryError::UnsupportedRelationQuery(
             "Reading user-provided $transactionId predicates is not supported in history queries yet".into()));
@@ -1171,9 +1187,9 @@ fn validate_query_canonical_parts_as(
             }
         }
         if history_names.contains(&query.table) {
-            return validate_history_query(query, &virtual_schema, role);
+            return validate_history_query(query, &virtual_schema, role, build_canonical);
         }
-        return validate_query_canonical_parts_as(query, &virtual_schema, role);
+        return validate_query_impl(query, &virtual_schema, role, build_canonical);
     }
     let root = schema_table(schema, &query.table)?;
     let mut resolved_query = query.clone();
@@ -1221,12 +1237,16 @@ fn validate_query_canonical_parts_as(
             resolved.relation = None;
             resolved.select = query.select.clone();
             let retain_relation = retain_relation_output_projection(query, relation, root, role)?;
+            if !build_canonical {
+                validate_query_impl(&resolved, schema, RelationProjectionRole::Result, false)?;
+                return Ok(None);
+            }
             let (mut normalized, params, _) = validate_query_canonical_parts(&resolved, schema)?;
             if retain_relation {
                 normalized.relation = Some(relation.clone());
             }
             let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
-            return Ok((normalized, params, canonical));
+            return Ok(Some((normalized, params, canonical)));
         }
         validate_retained_relation_outer_query(query)?;
         reject_presentation_over_relation_projection(query)?;
@@ -1237,9 +1257,12 @@ fn validate_query_canonical_parts_as(
                 validate_select_column(root, column)?;
             }
         }
+        if !build_canonical {
+            return Ok(None);
+        }
         let normalized = normalize_query(&resolved_query);
         let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
-        return Ok((normalized, params, canonical));
+        return Ok(Some((normalized, params, canonical)));
     }
     let flat_filter_schema = if let Some(flat_join) = &query.flat_join {
         let unsupported = [
@@ -1305,9 +1328,12 @@ fn validate_query_canonical_parts_as(
             planner_column_type(root, &order.column)?;
         }
     }
+    if !build_canonical {
+        return Ok(None);
+    }
     let normalized = normalize_query(&resolved_query);
     let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
-    Ok((normalized, params, canonical))
+    Ok(Some((normalized, params, canonical)))
 }
 
 /// Whether a single (non-UNION) relation keeps its explicit output
