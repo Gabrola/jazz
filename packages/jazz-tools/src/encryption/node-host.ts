@@ -83,7 +83,7 @@ export function keylessBackend(
 export function keylessEncryption(
   db: Db,
   schema: WasmSchema,
-  runtime: NativeRuntimeAdapter,
+  runtime: Pick<NativeRuntimeAdapter, "tableIdentity">,
 ): Encryption {
   const refuse = (): never => {
     throw new EncryptionError(

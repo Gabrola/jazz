@@ -62,11 +62,11 @@ import { publishLoadedDeployment } from "../dev/catalogue.js";
 import { DeploymentError } from "../dev/catalogue-api.js";
 import type { Session } from "../runtime/context.js";
 import type { Db } from "../runtime/db.js";
-import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
   backendHoldsLiveWork,
+  openEmbeddedBackendSession,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
@@ -1167,8 +1167,21 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   async function backendSession(
     next: CreateJazzOptions,
     published?: string,
-  ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
+  ): Promise<{ session: { close(): Promise<void> }; client: JazzClient }> {
     pin = published ?? (await publish(next));
+    if (core.openBackendBridge) {
+      const opened = await openEmbeddedBackendSession({
+        appId,
+        env: environment,
+        app: next.app,
+        permissions: compiledPermissionsOf(next),
+        serverUrl: core.serverUrl,
+        backendSecret: core.backendSecret,
+        bundle: pin,
+        openBridge: core.openBackendBridge,
+      });
+      return { session: opened, client: opened.client };
+    }
     const session = await openJazzSession({
       appId,
       env: environment,
@@ -1186,7 +1199,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return { session, client: opened.client };
   }
 
-  let session: SessionCore<JazzClient>;
+  let session: { close(): Promise<void> };
   let backend: JazzClient;
   try {
     ({ session, client: backend } = await backendSession(options));
@@ -1213,7 +1226,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       const published = await publish(next);
       if (published !== pin) {
         const previousPin = pin;
-        let fresh: { session: SessionCore<JazzClient>; client: JazzClient };
+        let fresh: { session: { close(): Promise<void> }; client: JazzClient };
         try {
           fresh = await backendSession(next, published);
         } catch (error) {
@@ -1237,7 +1250,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
    * writes); a close of this Jazz closes those left.
    */
   const retiring = new Set<() => Promise<void>>();
-  function retire(old: SessionCore<JazzClient>): void {
+  function retire(old: { close(): Promise<void> }): void {
     let closed: Promise<void> | undefined;
     const closeOld = (): Promise<void> => {
       clearTimeout(timer);

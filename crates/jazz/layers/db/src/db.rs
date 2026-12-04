@@ -2889,6 +2889,45 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         true
     }
 
+    /// Temporarily bind `claims` to `author` for the duration of `f`, restoring
+    /// any prior claims when `f` finishes, errors, panics, or is cancelled.
+    ///
+    /// Ignores `AuthorSubject::SYSTEM` (which has no session claims) and does
+    /// not settle an open transaction's overlay or refresh live subscriptions:
+    /// subscriptions carry fixed claims via
+    /// [`PreparedQuery::with_identity_claims`].
+    pub async fn with_scoped_claims<R>(
+        &self,
+        scoped: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+        f: impl AsyncFnOnce() -> R,
+    ) -> R {
+        let Some((author, claims)) = scoped.filter(|(author, _)| *author != AuthorSubject::SYSTEM)
+        else {
+            return f().await;
+        };
+        struct Restore<'a, Driver: SqlConnection + Send> {
+            db: &'a Db<Driver>,
+            author: AuthorSubject,
+            previous: Option<BTreeMap<String, Value>>,
+        }
+        impl<Driver: SqlConnection + Send> Drop for Restore<'_, Driver> {
+            fn drop(&mut self) {
+                let mut claims = self.db.inner.claims.borrow_mut();
+                match self.previous.take() {
+                    Some(previous) => claims.insert(self.author, previous),
+                    None => claims.remove(&self.author),
+                };
+            }
+        }
+        let previous = self.inner.claims.borrow_mut().insert(author, claims);
+        let _restore = Restore {
+            db: self,
+            author,
+            previous,
+        };
+        f().await
+    }
+
     /// Whether a tick has creator index work to do now (one table's index
     /// to build, or which ones are missing to find): a host that ticks only
     /// when there is work ticks for this too, or an idle store never builds
@@ -12665,9 +12704,10 @@ enum BatchKind {
 }
 
 /// One read of a serializable transaction: what it returned (row ids and
-/// versions) at the snapshot, re-checked at commit.
+/// versions) at the snapshot, re-checked at commit under the same identity.
 struct ReadRecord {
     prepared: PreparedQuery,
+    identity: Option<AuthorSubject>,
     include_deleted: bool,
     /// The view it read through.
     through: ReadThrough,
@@ -13612,7 +13652,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         view: read.through.view.clone(),
                         ..ReadSpec::default()
                     };
-                    let now = inner.read_versions(&read.prepared, None, &spec).await?;
+                    let now = inner
+                        .read_versions(&read.prepared, read.identity, &spec)
+                        .await?;
                     let changed = now.len() != read.rows.len()
                         || now.iter().zip(&read.rows).any(|(now, then)| {
                             now.0 != then.0
@@ -13688,7 +13730,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     view: read.through.view.clone(),
                     ..ReadSpec::default()
                 };
-                if inner.read_versions(&read.prepared, None, &spec).await? != read.rows {
+                if inner
+                    .read_versions(&read.prepared, read.identity, &spec)
+                    .await?
+                    != read.rows
+                {
                     return Err(conflict(
                         "a row read by the transaction changed since its snapshot",
                     ));
@@ -14276,6 +14322,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         &self,
         id: OpenTransactionId,
         prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
         include_deleted: bool,
         snapshot: Pos,
         through: ReadThrough,
@@ -14299,7 +14346,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             view: through.view.clone(),
             ..ReadSpec::default()
         };
-        let rows = inner.read_versions(prepared, None, &read).await?;
+        let rows = inner.read_versions(prepared, identity, &read).await?;
         if let Some(Batch {
             kind:
                 BatchKind::Serializable {
@@ -14327,6 +14374,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             reads.push(ReadRecord {
                 prepared: prepared.clone(),
+                identity,
                 include_deleted,
                 through,
                 rows,
@@ -14877,6 +14925,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .record_read(
                     self.id,
                     widened.as_ref().unwrap_or(&prepared),
+                    identity,
                     include_deleted,
                     snapshot,
                     through,

@@ -152,7 +152,12 @@ async function openInProcessCore(
       : "jazz: store memory (its data lasts as long as this process)",
   );
   const tokenSecret = store.kind === "memory" ? newTokenSecret() : core.tokenSecret;
-  return { ...connection, appSecret: adminSecret, ...(tokenSecret == null ? {} : { tokenSecret }) };
+  return {
+    ...connection,
+    openBackendBridge: (bundle, onEvent) => core.openBackendBridge(bundle, onEvent),
+    appSecret: adminSecret,
+    ...(tokenSecret == null ? {} : { tokenSecret }),
+  };
 }
 
 /**

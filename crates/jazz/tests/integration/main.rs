@@ -15,6 +15,8 @@ mod aggregate_nullable_keys;
 mod aggregate_ordering;
 #[path = "../array_columns.rs"]
 mod array_columns;
+#[path = "../authority_scoped_views.rs"]
+mod authority_scoped_views;
 #[path = "../authorization_scope_reentry.rs"]
 mod authorization_scope_reentry;
 #[path = "../band_chat_room_list_plan.rs"]

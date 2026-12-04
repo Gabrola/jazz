@@ -12109,6 +12109,41 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.client().map_or(0, |client| client.advice.len())
     }
 
+    /// Dry-run `action` under this handle's schema and policies as `identity`
+    /// (`None` or [`AuthorSubject::SYSTEM`]: system/trusted backend) with
+    /// optional request `claims`, rolling back any staged writes.
+    ///
+    /// A store that is itself a replica answers `Ok(PermissionAdvice::Unknown)`.
+    /// Propagates `Err(error)` only when offloaded large-value chunks are
+    /// missing and [`Self::deferring_chunk_fetches`] deferred the fetch (or
+    /// chunk fetching failed).
+    pub async fn advise_for_view(
+        &self,
+        identity: Option<AuthorSubject>,
+        claims: Option<BTreeMap<String, Value>>,
+        action: PermissionAdviceAction,
+    ) -> Result<PermissionAdvice, Error> {
+        if self.is_client() {
+            return Ok(PermissionAdvice::Unknown);
+        }
+        let identity = identity.filter(|author| *author != AuthorSubject::SYSTEM);
+        let scoped = identity.zip(claims);
+        self.with_scoped_claims(scoped, async || {
+            self.fetching_with(&[], (), async |()| {
+                let active_schema = self.operation_schema();
+                self.advise_with_schema(
+                    identity,
+                    &active_schema,
+                    active_schema.policy_schema(),
+                    &action,
+                )
+                .await
+            })
+            .await
+        })
+        .await
+    }
+
     /// Dry-run `action` as `identity` (`None`: a trusted link) and roll it
     /// back. A server that is itself a replica answers `Unknown`.
     async fn advise(
@@ -12117,9 +12152,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         index: usize,
         action: PermissionAdviceAction,
     ) -> PermissionAdvice {
-        let active_schema = self.operation_schema();
         if self.is_client() {
             return PermissionAdvice::Unknown;
+        }
+        let active_schema = self.operation_schema();
+        let (governed, policies) = {
+            let inner = self.inner.without_overlay();
+            (
+                inner.governed_view(&active_schema, index),
+                inner.session_policies(index),
+            )
+        };
+        self.advise_with_schema(identity, &governed, &policies, &action)
+            .await
+            .unwrap_or(PermissionAdvice::Unknown)
+    }
+
+    async fn advise_with_schema(
+        &self,
+        identity: Option<AuthorSubject>,
+        governed: &Rc<Schema>,
+        policies: &Schema,
+        action: &PermissionAdviceAction,
+    ) -> Result<PermissionAdvice, Error> {
+        if self.is_client() {
+            return Ok(PermissionAdvice::Unknown);
         }
         let who = match identity {
             Some(author) => Who::Session(author),
@@ -12128,37 +12185,46 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let op = match action {
             PermissionAdviceAction::Read { table, row } => {
                 let inner = self.inner.without_overlay();
+                let Ok(stored_table) = governed.stored_table(table) else {
+                    return Ok(PermissionAdvice::Unknown);
+                };
                 let id = row.0.as_bytes().to_vec();
-                let images = match inner.images_where(&table, false, "id = ?1", &[&id]).await {
+                let images = match inner
+                    .images_where(stored_table, false, "id = ?1", &[&id])
+                    .await
+                {
                     Ok(images) => images,
-                    Err(_) => return PermissionAdvice::Unknown,
+                    Err(error) if crate::large::is_missing(&error) => return Err(error),
+                    Err(_) => return Ok(PermissionAdvice::Unknown),
                 };
                 let Some(image) = images.into_iter().find(|image| !image.deleted) else {
-                    return PermissionAdvice::Denied;
+                    return Ok(PermissionAdvice::Denied);
                 };
-                let policies = inner.session_policies(index);
-                return match readable(inner, &policies, &table, row, &image.key, identity).await {
-                    Ok(true) => PermissionAdvice::Allowed,
-                    Ok(false) => PermissionAdvice::Denied,
-                    Err(_) => PermissionAdvice::Unknown,
+                return match readable(inner, policies, stored_table, *row, &image.key, identity)
+                    .await
+                {
+                    Ok(true) => Ok(PermissionAdvice::Allowed),
+                    Ok(false) => Ok(PermissionAdvice::Denied),
+                    Err(error) if crate::large::is_missing(&error) => Err(error),
+                    Err(_) => Ok(PermissionAdvice::Unknown),
                 };
             }
             // The candidate gets a fresh id, as the insert it previews will:
             // no other row can reference it yet, so the dry run decides what
             // the authority would.
             PermissionAdviceAction::Insert { table, cells } => StagedOp::Insert(
-                table,
-                cells,
+                table.clone(),
+                cells.clone(),
                 InsertOptions {
                     row_id: Some(RowUuid::from_bytes(*uuid::Uuid::new_v4().as_bytes())),
                     ..Default::default()
                 },
             ),
             PermissionAdviceAction::Update { table, row, patch } => {
-                StagedOp::Update(table, row, patch, Default::default())
+                StagedOp::Update(table.clone(), *row, patch.clone(), Default::default())
             }
             PermissionAdviceAction::Delete { table, row } => {
-                StagedOp::Delete(table, row, Default::default())
+                StagedOp::Delete(table.clone(), *row, Default::default())
             }
         };
         let inner = self.inner.without_overlay();
@@ -12168,10 +12234,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let advised = conn
             .db_scope_then("advise", async || {
                 let mark = inner.changed.borrow().len();
-                // Dry-run under the session's policies: a pinned session's bundle.
-                let governed = inner.governed_view(&active_schema, index);
                 let applied = (async {
-                    let prepared = inner.prepare_write(governed, op)?;
+                    let prepared = inner.prepare_write(governed.clone(), op)?;
                     inner
                         .apply_as(&prepared, who, seq, None, None)
                         .await
@@ -12183,10 +12247,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             })
             .await;
         match advised {
-            Err(_) => PermissionAdvice::Unknown,
-            Ok(Ok(())) => PermissionAdvice::Allowed,
-            Ok(Err(error)) if error.code == ErrorCode::WriteRejected => PermissionAdvice::Denied,
-            Ok(Err(_)) => PermissionAdvice::Unknown,
+            Err(error) if crate::large::is_missing(&error) => Err(error),
+            Err(_) => Ok(PermissionAdvice::Unknown),
+            Ok(Ok(())) => Ok(PermissionAdvice::Allowed),
+            Ok(Err(error)) if crate::large::is_missing(&error) => Err(error),
+            Ok(Err(error)) if error.code == ErrorCode::WriteRejected => {
+                Ok(PermissionAdvice::Denied)
+            }
+            Ok(Err(_)) => Ok(PermissionAdvice::Unknown),
         }
     }
 
@@ -15273,7 +15341,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .map(|claims| (identity, claims));
         let db = self.session_db(index).await;
         let tables = self
-            .with_claims(vouched, async || {
+            .with_scoped_claims(vouched, async || {
                 let prepared = db.prepare_query_bound(query, binding.clone()).ok()?;
                 let inner = self.inner.without_overlay();
                 let namespace = inner.read_namespace(&prepared).await.ok()?;
@@ -17136,42 +17204,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         let claims = claims.filter(|_| identity != AuthorSubject::SYSTEM);
         let vouched = claims.clone().map(|claims| (identity, claims));
-        self.with_claims(vouched, async || {
+        self.with_scoped_claims(vouched, async || {
             self.serve_as(index, message, claims).await
         })
         .await
-    }
-
-    /// Restore this author's prior claims when the request finishes or is cancelled.
-    async fn with_claims<R>(
-        &self,
-        vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
-        f: impl AsyncFnOnce() -> R,
-    ) -> R {
-        let Some((author, claims)) = vouched else {
-            return f().await;
-        };
-        struct Restore<'a, Driver: SqlConnection + Send> {
-            db: &'a Db<Driver>,
-            author: AuthorSubject,
-            previous: Option<BTreeMap<String, Value>>,
-        }
-        impl<Driver: SqlConnection + Send> Drop for Restore<'_, Driver> {
-            fn drop(&mut self) {
-                let mut claims = self.db.inner.claims.borrow_mut();
-                match self.previous.take() {
-                    Some(previous) => claims.insert(self.author, previous),
-                    None => claims.remove(&self.author),
-                };
-            }
-        }
-        let previous = self.inner.claims.borrow_mut().insert(author, claims);
-        let _restore = Restore {
-            db: self,
-            author,
-            previous,
-        };
-        f().await
     }
 
     async fn serve_as(
@@ -17523,7 +17559,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             _ => policy,
                         };
                         let vouched = vouched(policy, who, acting);
-                        self.with_claims(vouched, async || {
+                        self.with_scoped_claims(vouched, async || {
                             self.advise(identity, index, action).await
                         })
                         .await
@@ -18171,7 +18207,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     settle: Default::default(),
                                 };
                                 let vouched = vouched(policy, who, acting);
-                                self.with_claims(vouched, async || {
+                                self.with_scoped_claims(vouched, async || {
                                     db.authorize_commit(
                                         who,
                                         policy,
@@ -18788,7 +18824,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let inner = &self.inner;
             inner.retention_of(inner.owner_version.get())
         };
-        self.with_claims(claims.map(|claims| (identity, claims)), async || {
+        self.with_scoped_claims(claims.map(|claims| (identity, claims)), async || {
             db.authorize_commit(
                 who,
                 policy,
