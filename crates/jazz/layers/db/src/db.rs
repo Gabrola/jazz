@@ -11548,11 +11548,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let Some(bundle) = bundle else {
             return Ok(self.governed_view(version));
         };
-        let inner = self.inner.without_overlay();
-        let Some((_, governing)) = inner.bundle(bundle).await? else {
-            return Ok(None);
+        // Fast path: a cached bundle resolves purely in memory without touching
+        // SQLite, so it must not settle an active transaction savepoint overlay
+        // (settling between staged writes causes O(N^2) overlay replays).
+        let cached = self.inner.as_ref().bundles.borrow().get(bundle).cloned();
+        let governing = match cached {
+            Some((_, governing)) => governing,
+            None => {
+                let inner = self.inner.without_overlay();
+                let Some((_, governing)) = inner.bundle(bundle).await? else {
+                    return Ok(None);
+                };
+                governing
+            }
         };
-        let Some(view) = inner.governed_by(version, governing) else {
+        let Some(view) = self.inner.as_ref().governed_by(version, governing) else {
             return Ok(None);
         };
         Ok(Some(Db {

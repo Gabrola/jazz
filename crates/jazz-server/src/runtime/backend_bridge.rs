@@ -1053,10 +1053,15 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
     }
 
-    pub(super) fn backend_op(&mut self, id: BackendBridgeId, op: BackendOp, reply: BackendOpReply) {
+    pub(super) fn backend_op(
+        &mut self,
+        id: BackendBridgeId,
+        op: BackendOp,
+        reply: BackendOpReply,
+    ) -> bool {
         let Some(bridge) = self.backend_bridges.get_mut(&id) else {
             let _ = reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
-            return;
+            return false;
         };
         if !bridge.parked.is_empty() {
             bridge.parked.push_back(ParkedBackendOp {
@@ -1064,9 +1069,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 reply,
                 ran_at: u64::MAX,
             });
-            return;
+            return false;
         }
-        self.run_backend_op(id, op, reply);
+        let op_needs_tick = backend_op_needs_tick(&op, bridge);
+        let parked = self.run_backend_op(id, op, reply);
+        op_needs_tick || parked
     }
 
     fn run_backend_op(
@@ -1236,6 +1243,39 @@ fn sub_event(subscription: u64, event: SubscriptionEvent) -> (BackendSubEvent, b
             },
             true,
         ),
+    }
+}
+
+fn backend_op_needs_tick<C: jazz::storage::SqlConnection + Send>(
+    op: &BackendOp,
+    bridge: &BackendBridgeSession<C>,
+) -> bool {
+    match op {
+        BackendOp::Subscribe { .. } | BackendOp::Unsubscribe { .. } | BackendOp::Commit { .. } => {
+            true
+        }
+        BackendOp::Insert { transaction, .. }
+        | BackendOp::Update { transaction, .. }
+        | BackendOp::Upsert { transaction, .. }
+        | BackendOp::Delete { transaction, .. }
+        | BackendOp::Restore { transaction, .. }
+        | BackendOp::UpdateLargeValues { transaction, .. } => transaction.is_none(),
+        BackendOp::FinishStream { stream } => bridge
+            .streams
+            .get(stream)
+            .is_none_or(|open| open.transaction.is_none()),
+        // Pure reads and transaction staging/rollback produce neither committed
+        // writes nor subscription deltas; skipping Owner::tick preserves the
+        // active savepoint overlay across staged writes and avoids idle ticks.
+        BackendOp::Query { .. }
+        | BackendOp::Begin { .. }
+        | BackendOp::Rollback { .. }
+        | BackendOp::CaptureSnapshot
+        | BackendOp::BeginStream { .. }
+        | BackendOp::StreamChunk { .. }
+        | BackendOp::AbortStream { .. }
+        | BackendOp::ExplainReadClauses { .. }
+        | BackendOp::PermissionAdvice { .. } => false,
     }
 }
 
@@ -2528,6 +2568,119 @@ mod tests {
             }
             other => panic!("expected Written with tx_id, got {other:?}"),
         }
+
+        bridge.close_async().await.unwrap();
+        store.close().unwrap();
+    }
+
+    /// Staging many writes (interleaved with in-transaction reads) through the
+    /// embedded backend bridge keeps the transaction's SQLite savepoint overlay
+    /// applied across every stage (zero O(N^2) overlay replays), and read-only
+    /// bridge queries do not trigger redundant `Owner::tick` runs.
+    #[tokio::test]
+    async fn bridge_preserves_transaction_overlay_across_staged_writes_and_skips_read_ticks() {
+        let (store, bridge, _events) = open_notes_bridge().await;
+        let alice = AuthorSubject::authenticated("https://auth.example", "alice").unwrap();
+        let alice_sub = Value::String(alice.principal_parts().1);
+
+        let tx = "66666666666666666666666666666666".to_owned();
+        bridge
+            .enqueue(BackendOp::Begin {
+                transaction: tx.clone(),
+                kind: "mergeable".to_owned(),
+                auth: BackendAuth::System,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Stage 100 inserts with periodic in-transaction reads: Db::pinned_view
+        // (cached bundle) and StoreLoop (needs_tick = false for staged ops)
+        // must preserve the active savepoint overlay with zero replays.
+        for i in 0..100usize {
+            bridge
+                .enqueue(BackendOp::Insert {
+                    table: "notes".to_owned(),
+                    cells: encode_cells(&[
+                        ("owner", alice_sub.clone()),
+                        ("org", Value::String("acme".to_owned())),
+                        ("body", Value::String(format!("row-{i}"))),
+                    ]),
+                    options_json: "{}".to_owned(),
+                    transaction: Some(tx.clone()),
+                    auth: BackendAuth::System,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if i % 25 == 24 {
+                let visible = bridge
+                    .enqueue(BackendOp::Query {
+                        query: notes_query_bytes(),
+                        options_json: "{}".to_owned(),
+                        transaction: Some(tx.clone()),
+                        auth: BackendAuth::System,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(decode_row_count(visible), i + 1);
+            }
+        }
+
+        // Verify zero overlay replays occurred across all 100 staged writes + 4 tx reads.
+        let (replays_tx, replays_rx) = oneshot::channel();
+        bridge
+            .runtime
+            .dispatch(Job::Test(Box::new(move |owner| {
+                let _ = replays_tx.send(owner.db.overlay_replays_for_test());
+            })))
+            .unwrap();
+        assert_eq!(
+            replays_rx.await.unwrap(),
+            0,
+            "cached pinned_view and staged BackendOps must not settle the overlay"
+        );
+
+        bridge
+            .enqueue(BackendOp::Commit { transaction: tx })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Fence behind the Commit's own post-slice Owner::tick via one query, then
+        // verify 10 subsequent read-only queries trigger zero additional ticks.
+        let first = bridge
+            .enqueue(BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode_row_count(first), 100);
+
+        let ticks_before = store.inner.ticks.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            let reply = bridge
+                .enqueue(BackendOp::Query {
+                    query: notes_query_bytes(),
+                    options_json: "{}".to_owned(),
+                    transaction: None,
+                    auth: BackendAuth::System,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode_row_count(reply), 100);
+        }
+        assert_eq!(
+            store.inner.ticks.load(Ordering::Relaxed),
+            ticks_before,
+            "read-only BackendOp::Query calls should not trigger Owner::tick"
+        );
 
         bridge.close_async().await.unwrap();
         store.close().unwrap();
