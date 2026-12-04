@@ -55,6 +55,8 @@ mod created_by_index;
 mod created_by_seek;
 #[path = "../created_by_wake.rs"]
 mod created_by_wake;
+#[path = "../deferred_analyze_and_slow_hints.rs"]
+mod deferred_analyze_and_slow_hints;
 #[path = "../deferred_durability_acks.rs"]
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
@@ -97,6 +99,8 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../fk_exists_lifting.rs"]
+mod fk_exists_lifting;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]

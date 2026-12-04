@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use jazz::db::{
     CurrentRow, Db, DbConfig, DbIdentity, InsertOptions, PreparedQuery, ReadOpts, ReadTier,
     SubscriptionEvent, SubscriptionStream, UpdateOptions, block_on, set_hoist_pinned_policies,
+    set_lift_fk_exists,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{OrderDirection, Query, any_of, col, eq, lit, ne, not};
@@ -569,4 +570,76 @@ fn pins_reach_only_the_root_row() {
     assert!(sql.contains("IS t.\"parent"), "{sql}");
     assert_eq!(sql.matches("e1.\"org").count(), 1, "{sql}");
     assert_eq!(sql.matches("e2.\"org").count(), 1, "{sql}");
+}
+
+/// Unpinned 1-FK `PolicyExpr::Exists` lifted to NULL-safe `IN (...)` must
+/// return identical rows to correlated `EXISTS` across random unpinned scans,
+/// nullable FKs, NULL membership rows, self-referencing tables, and live writes.
+#[test]
+fn unpinned_fk_exists_lifting_matches_correlated_exists() {
+    for seed in [1u64, 7, 11, 42] {
+        let mut rng = Rng(seed);
+        let mut world = World::open();
+        for _ in 0..40 {
+            let table = if rng.next(5) == 0 {
+                "memberships"
+            } else {
+                ITEMS[rng.next(ITEMS.len())]
+            };
+            // Mix unpinned scans, filters, ordering, and limits.
+            let mut query = Query::from(table);
+            if table == "memberships" {
+                match rng.next(3) {
+                    0 => {}
+                    1 => {
+                        query = query.filter(eq(col("role"), lit(Value::String("member".into()))));
+                    }
+                    _ => {
+                        query = query.order_by("role", OrderDirection::Asc).limit(5);
+                    }
+                }
+            } else {
+                match rng.next(5) {
+                    0 => {}
+                    1 => {
+                        query = query.filter(eq(col("rank"), lit(Value::I64(rng.next(4) as i64))));
+                    }
+                    2 => {
+                        query = query.filter(ne(col("rank"), lit(Value::I64(2))));
+                    }
+                    3 => {
+                        query = query.filter(eq(col("label"), lit(Value::String("public".into()))));
+                    }
+                    _ => {
+                        query = query.order_by("rank", OrderDirection::Desc).limit(5);
+                    }
+                }
+            }
+            let prepared = world.db.prepare_query(&query).unwrap();
+            let reader = user(rng.next(USERS));
+            set_lift_fk_exists(false);
+            let reference = snapshot(
+                &block_on(
+                    world
+                        .db
+                        .all_for_identity(&prepared, ReadOpts::default(), reader),
+                )
+                .unwrap(),
+            );
+            set_lift_fk_exists(true);
+            let lifted = snapshot(
+                &block_on(
+                    world
+                        .db
+                        .all_for_identity(&prepared, ReadOpts::default(), reader),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                lifted, reference,
+                "seed={seed} table={table} query={query:?}"
+            );
+            world.write(&mut rng);
+        }
+    }
 }

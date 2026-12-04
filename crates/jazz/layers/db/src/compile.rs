@@ -295,6 +295,9 @@ pub struct Ctx<'a> {
     /// Whether compile-time policy constant folding and leaf `EXISTS`
     /// factoring are active (off for differential tests' reference compile).
     pub fold_policies: bool,
+    /// Whether unpinned 1-FK `PolicyExpr::Exists` / `ExistsRel` policies lift
+    /// to NULL-safe `IN (...)` subqueries (off for differential tests).
+    pub lift_fk_exists: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -421,6 +424,7 @@ pub struct Compiled {
 thread_local! {
     static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static FOLD_POLICIES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static LIFT_FK_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Whether reads compiled on this thread pin their root read policy to
@@ -461,6 +465,25 @@ fn fold_policies() -> bool {
     true
 }
 
+/// Whether unpinned 1-FK `PolicyExpr::Exists` and `ExistsRel` policies lift
+/// to NULL-safe `IN (...)` subqueries on this thread. On by default;
+/// differential tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_lift_fk_exists(on: bool) {
+    LIFT_FK_EXISTS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn lift_fk_exists() -> bool {
+    LIFT_FK_EXISTS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn lift_fk_exists() -> bool {
+    true
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(
         schema: &'a Schema,
@@ -492,6 +515,7 @@ impl<'a> Ctx<'a> {
             pinning: false,
             hoist_pins: hoist_pins(),
             fold_policies: fold_policies(),
+            lift_fk_exists: lift_fk_exists(),
         }
     }
 
@@ -1876,9 +1900,11 @@ impl<'a> Ctx<'a> {
                 let paged = array.limit.is_some() || array.offset > 0;
                 let source = self.source(child)?;
                 let source = if elements {
-                    format!("json_each({mark}) AS _p JOIN json_each(_p.value) AS r JOIN {source}")
+                    format!(
+                        "json_each({mark}) AS _p CROSS JOIN json_each(_p.value) AS r CROSS JOIN {source}"
+                    )
                 } else {
-                    format!("json_each({mark}) AS _p JOIN {source}")
+                    format!("json_each({mark}) AS _p CROSS JOIN {source}")
                 };
                 let mut cells = vec![
                     format!("{alias}.id"),
@@ -1896,14 +1922,18 @@ impl<'a> Ctx<'a> {
                     // child in a window instead reads all of each parent's
                     // children (a room's whole history for its newest
                     // message). The source is the stored table (see
-                    // `compile_children_batch`), one row per (id, branch),
-                    // so the outer read seeks the page back by those.
+                    // `compile_children_batch`), whose `rid INTEGER PRIMARY KEY`
+                    // uniquely identifies every `(id, _branch)` row. Seeking by
+                    // scalar `rid` avoids SQLite splitting a `(id, _branch)`
+                    // row-value `IN` after `ANALYZE` sees `id` is unique (which
+                    // would leave the tuple as a residual filter and re-run the
+                    // correlated subquery once per returned row).
                     let limit = self.bind(Sql::Integer(array.limit.map_or(-1, |l| l as i64)));
                     let offset = self.bind(Sql::Integer(array.offset as i64));
                     let page_source = self.source(child)?;
                     format!(
-                        "SELECT {} FROM {source} AS {alias} WHERE ({alias}.id, {alias}._branch) IN \
-                         (SELECT {alias}.id, {alias}._branch FROM {page_source} AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}) \
+                        "SELECT {} FROM {source} AS {alias} WHERE {alias}.rid IN \
+                         (SELECT {alias}.rid FROM {page_source} AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}) \
                          ORDER BY _p.key, {order}",
                         cells.join(", "),
                         and(&wheres),
@@ -2551,11 +2581,24 @@ impl<'a> Ctx<'a> {
                 self.policy_or_folded(parts, table, alias, outer, session, depth)?
             }
             PolicyExpr::Or(parts) => {
-                let parts = parts
+                // An OR arm comparing a pinned column (e.g., `userId = session.claims.userId`
+                // under `WHERE userId = $me`) often short-circuits to TRUE for every row.
+                // Correlated `EXISTS` runs 0 times on short-circuit, whereas SQLite eagerly
+                // materializes an uncorrelated `IN (SELECT ...)` `LIST SUBQUERY` anyway.
+                let has_pinned_short_circuit = self.pinning
+                    && parts
+                        .iter()
+                        .any(|p| self.arm_compares_pinned_column(p, table, alias));
+                let saved_lift = self.lift_fk_exists;
+                if has_pinned_short_circuit {
+                    self.lift_fk_exists = false;
+                }
+                let compiled = parts
                     .iter()
-                    .map(|p| recurse(self, p))
-                    .collect::<Result<Vec<_>, _>>()?;
-                or(&parts)
+                    .map(|p| self.policy_expr(p, table, alias, outer, session, depth))
+                    .collect::<Result<Vec<_>, _>>();
+                self.lift_fk_exists = saved_lift;
+                or(&compiled?)
             }
             PolicyExpr::Not(inner) => {
                 let mark = self.params.len();
@@ -2789,6 +2832,63 @@ impl<'a> Ctx<'a> {
             } => {
                 let target = self.table(target)?;
                 let mark = self.params.len();
+                if self.lift_row_keys
+                    && self.lift_fk_exists
+                    && depth == DEFAULT_INHERITS_DEPTH
+                    && !self.in_inherits_from
+                    && let Some((inner_col, outer_col, rest_expr)) =
+                        extract_single_outer_eq(condition)
+                    && pinnable(table, outer_col)
+                    && pinnable(target, inner_col)
+                {
+                    let outer_sql = column_sql(table, alias, outer_col)?;
+                    let already_pinned = self
+                        .pins
+                        .iter()
+                        .any(|(pinned, _, _)| pinned == &outer_sql);
+                    if !already_pinned {
+                        let outer_nullable = outer_col != "id"
+                            && matches!(table.column_type(outer_col), Some(ValueType::Nullable(_)));
+                        let e = self.alias("e");
+                        let inner_sql = column_sql(target, &e, inner_col)?;
+                        let rest =
+                            self.policy_expr(&rest_expr, target, &e, None, session, depth)?;
+                        if self.fold_policies && rest == "0" {
+                            self.params.truncate(mark);
+                            return Ok("0".to_owned());
+                        }
+                        let src = self.source(target)?;
+                        let rest_clause = if self.fold_policies && rest == "1" {
+                            String::new()
+                        } else {
+                            format!(" AND {rest}")
+                        };
+                        let in_branch = format!(
+                            "({outer_sql} IS NOT NULL AND {outer_sql} IN (SELECT {inner_sql} \
+                             FROM {src} AS {e} WHERE ({e}._state & {STATE_DELETED}) = 0 \
+                             AND {inner_sql} IS NOT NULL{rest_clause}))"
+                        );
+                        if !outer_nullable {
+                            return Ok(in_branch);
+                        }
+                        let e2 = self.alias("e");
+                        let inner_sql2 = column_sql(target, &e2, inner_col)?;
+                        let rest2 =
+                            self.policy_expr(&rest_expr, target, &e2, None, session, depth)?;
+                        let rest2_clause = if self.fold_policies && rest2 == "1" {
+                            String::new()
+                        } else {
+                            format!(" AND {rest2}")
+                        };
+                        let src2 = self.source(target)?;
+                        let null_branch = format!(
+                            "({outer_sql} IS NULL AND EXISTS (SELECT 1 FROM {src2} AS {e2} \
+                             WHERE ({e2}._state & {STATE_DELETED}) = 0 \
+                             AND {inner_sql2} IS NULL{rest2_clause}))"
+                        );
+                        return Ok(format!("({in_branch} OR {null_branch})"));
+                    }
+                }
                 let e = self.alias("e");
                 let inner =
                     self.policy_expr(condition, target, &e, Some((table, alias)), session, depth)?;
@@ -3230,39 +3330,84 @@ impl<'a> Ctx<'a> {
         outer_alias: &str,
         session: &Session,
     ) -> Result<String, Error> {
-        // Correlated only by `key = outer row id`, the relation runs once
-        // as `outer.id IN (SELECT key ...)`: SQLite materializes an
-        // uncorrelated IN list, where an EXISTS re-runs its body (a
-        // recursive closure included) for every outer row.
+        // Correlated only by `key = outer_col`, the relation runs once as a
+        // NULL-safe `IN (SELECT key ...)`: SQLite materializes an uncorrelated
+        // IN list, whereas EXISTS re-runs its body for every outer row.
+        let lifted_col: Option<&str> = if self.lift_row_keys && outer_key_only(rel) {
+            Some("id")
+        } else if self.lift_row_keys && self.lift_fk_exists {
+            outer_key_column(rel).filter(|col| {
+                if !pinnable(outer, col) || !rel_has_non_outer_filter_or_join(rel) {
+                    return false;
+                }
+                let Ok(outer_sql) = column_sql(outer, outer_alias, col) else {
+                    return false;
+                };
+                !self.pins.iter().any(|(pinned, _, _)| pinned == &outer_sql)
+            })
+        } else {
+            None
+        };
         let key = std::cell::RefCell::new(None);
-        let keyed = self.lift_row_keys && outer_key_only(rel);
         let scope = RelScope {
             outer: Some((outer, outer_alias)),
             frontier: None,
             session,
-            key: keyed.then_some(&key),
+            key: lifted_col.map(|col| (col, &key)),
         };
-        let mut rel = self.relation(rel, &scope)?;
-        let with = if rel.ctes.is_empty() {
+        let mut compiled = self.relation(rel, &scope)?;
+        let with = if compiled.ctes.is_empty() {
             String::new()
         } else {
-            format!("WITH RECURSIVE {} ", rel.ctes.join(", "))
+            format!("WITH RECURSIVE {} ", compiled.ctes.join(", "))
         };
-        if let Some(key) = key.into_inner() {
-            // A NULL key matches no row id, and keeps `IN` two-valued. `IN`
-            // compares with the left side's collation, as `=` on the key
-            // did: row ids are blobs, which have none.
-            rel.wheres.push(format!("{key} IS NOT NULL"));
-            return Ok(format!(
-                "{outer_alias}.id IN ({with}SELECT {key} FROM {} WHERE {})",
-                rel.sql_from_clause(),
-                and(&rel.wheres)
-            ));
+        if let (Some(outer_col), Some(key_sql)) = (lifted_col, key.into_inner()) {
+            // A NULL key never enters `IN (...)`, keeping `IN` two-valued.
+            compiled.wheres.push(format!("{key_sql} IS NOT NULL"));
+            if outer_col == "id" {
+                return Ok(format!(
+                    "{outer_alias}.id IN ({with}SELECT {key_sql} FROM {} WHERE {})",
+                    compiled.sql_from_clause(),
+                    and(&compiled.wheres)
+                ));
+            }
+            let outer_sql = column_sql(outer, outer_alias, outer_col)?;
+            let outer_nullable =
+                matches!(outer.column_type(outer_col), Some(ValueType::Nullable(_)));
+            let in_branch = format!(
+                "({outer_sql} IS NOT NULL AND {outer_sql} IN ({with}SELECT {key_sql} FROM {} WHERE {}))",
+                compiled.sql_from_clause(),
+                and(&compiled.wheres)
+            );
+            if !outer_nullable {
+                return Ok(in_branch);
+            }
+            let key2 = std::cell::RefCell::new(None);
+            let scope2 = RelScope {
+                outer: Some((outer, outer_alias)),
+                frontier: None,
+                session,
+                key: Some((outer_col, &key2)),
+            };
+            let mut compiled2 = self.relation(rel, &scope2)?;
+            let with2 = if compiled2.ctes.is_empty() {
+                String::new()
+            } else {
+                format!("WITH RECURSIVE {} ", compiled2.ctes.join(", "))
+            };
+            let key_sql2 = key2.into_inner().expect("same key column captured");
+            compiled2.wheres.push(format!("{key_sql2} IS NULL"));
+            let null_branch = format!(
+                "({outer_sql} IS NULL AND EXISTS ({with2}SELECT 1 FROM {} WHERE {}))",
+                compiled2.sql_from_clause(),
+                and(&compiled2.wheres)
+            );
+            return Ok(format!("({in_branch} OR {null_branch})"));
         }
         Ok(format!(
             "EXISTS ({with}SELECT 1 FROM {} WHERE {})",
-            rel.sql_from_clause(),
-            and(&rel.wheres)
+            compiled.sql_from_clause(),
+            and(&compiled.wheres)
         ))
     }
 
@@ -3539,6 +3684,19 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    fn rel_column_is_pinnable(&self, rel: &Rel, column: &RelationColumnRef) -> bool {
+        let Ok(sql) = self.resolve(rel, column) else {
+            return false;
+        };
+        rel.from.iter().any(|src| {
+            let Some(table_name) = src.table.as_deref() else {
+                return column.column == "id" && sql == format!("{}.id", src.alias);
+            };
+            let table = &self.schema.tables[table_name];
+            sql.starts_with(&format!("{}.", src.alias)) && pinnable(table, &column.column)
+        })
+    }
+
     fn rel_predicate(
         &mut self,
         predicate: &RelationPredicate,
@@ -3570,9 +3728,13 @@ impl<'a> Ctx<'a> {
                 left,
                 op: RelationCmpOp::Eq,
                 right,
-            } if scope.key.is_some() && is_outer_id(right) => {
+            } if scope.key.is_some_and(|(outer_col, _)| {
+                matches_outer_column(right, outer_col)
+                    && (outer_col == "id" || self.rel_column_is_pinnable(rel, left))
+            }) =>
+            {
                 // The correlation [`Self::exists_rel`] lifts out.
-                let key = scope.key.expect("key");
+                let (_, key) = scope.key.expect("key");
                 *key.borrow_mut() = Some(self.resolve(rel, left)?);
                 "1".to_owned()
             }
@@ -3675,9 +3837,9 @@ struct RelScope<'s> {
     frontier: Option<String>,
     session: &'s Session,
     /// Set when the relation's one outer reference is a conjoined
-    /// `column = outer row id` ([`outer_key_only`]): that comparison
-    /// compiles to true and leaves its column's SQL here.
-    key: Option<&'s std::cell::RefCell<Option<String>>>,
+    /// `column = outer.<outer_col>`: that comparison compiles to true and
+    /// leaves its column's SQL here.
+    key: Option<(&'s str, &'s std::cell::RefCell<Option<String>>)>,
 }
 
 impl Clone for RelScope<'_> {
@@ -3798,6 +3960,218 @@ fn outer_key_only(rel: &RelationExpr) -> bool {
         }
     }
     expr_refs(rel) == 1 && has_key(rel)
+}
+
+fn matches_outer_column(value: &RelationValueRef, outer_col: &str) -> bool {
+    if outer_col == "id" {
+        is_outer_id(value)
+    } else {
+        matches!(value, RelationValueRef::OuterColumn(c) if c.column == outer_col)
+    }
+}
+
+/// If `rel` refers to its outer row exactly once, as a conjoined
+/// `column = outer.<col>` outside any gather, return `Some(<col>)`.
+fn outer_key_column(rel: &RelationExpr) -> Option<&str> {
+    fn refs(value: &RelationValueRef) -> usize {
+        matches!(
+            value,
+            RelationValueRef::OuterColumn(_) | RelationValueRef::RowId(RelationRowIdRef::Outer)
+        ) as usize
+    }
+    fn key_refs(key: &RelationKeyRef) -> usize {
+        matches!(key, RelationKeyRef::RowId(RelationRowIdRef::Outer)) as usize
+    }
+    fn predicate_refs(predicate: &RelationPredicate) -> usize {
+        match predicate {
+            RelationPredicate::Cmp { right, .. }
+            | RelationPredicate::Contains { right, .. }
+            | RelationPredicate::StartsWith { right, .. }
+            | RelationPredicate::EndsWith { right, .. } => refs(right),
+            RelationPredicate::In { values, .. } => values.iter().map(refs).sum(),
+            RelationPredicate::Not(payload) => predicate_refs(payload),
+            RelationPredicate::Removed(removed) => match *removed {},
+            RelationPredicate::And(parts) | RelationPredicate::Or(parts) => {
+                parts.iter().map(predicate_refs).sum()
+            }
+            RelationPredicate::IsNull { .. }
+            | RelationPredicate::IsNotNull { .. }
+            | RelationPredicate::True
+            | RelationPredicate::False => 0,
+        }
+    }
+    fn expr_refs(rel: &RelationExpr) -> usize {
+        match rel {
+            RelationExpr::TableScan { .. } => 0,
+            RelationExpr::Filter { input, predicate } => {
+                expr_refs(input) + predicate_refs(predicate)
+            }
+            RelationExpr::Join { left, right, .. } => expr_refs(left) + expr_refs(right),
+            RelationExpr::Project { input, columns } => {
+                expr_refs(input)
+                    + columns
+                        .iter()
+                        .filter(|column| {
+                            column.expr == RelationProjectExpr::RowId(RelationRowIdRef::Outer)
+                        })
+                        .count()
+            }
+            RelationExpr::Gather {
+                seed,
+                step,
+                frontier_key,
+                dedupe_key,
+                ..
+            } => {
+                expr_refs(seed)
+                    + expr_refs(step)
+                    + key_refs(frontier_key)
+                    + dedupe_key.iter().map(key_refs).sum::<usize>()
+            }
+            _ => 2,
+        }
+    }
+    fn keyed_col(predicate: &RelationPredicate) -> Option<&str> {
+        match predicate {
+            RelationPredicate::Cmp {
+                op: RelationCmpOp::Eq,
+                right: RelationValueRef::RowId(RelationRowIdRef::Outer),
+                ..
+            } => Some("id"),
+            RelationPredicate::Cmp {
+                op: RelationCmpOp::Eq,
+                right: RelationValueRef::OuterColumn(c),
+                ..
+            } => Some(c.column.as_str()),
+            RelationPredicate::And(parts) => parts.iter().find_map(keyed_col),
+            _ => None,
+        }
+    }
+    fn find_key(rel: &RelationExpr) -> Option<&str> {
+        match rel {
+            RelationExpr::Filter { input, predicate } => {
+                keyed_col(predicate).or_else(|| find_key(input))
+            }
+            RelationExpr::Join { left, right, .. } => find_key(left).or_else(|| find_key(right)),
+            RelationExpr::Project { input, .. } => find_key(input),
+            _ => None,
+        }
+    }
+    if expr_refs(rel) == 1 {
+        find_key(rel)
+    } else {
+        None
+    }
+}
+
+/// Whether `rel` contains at least one join, gather, or predicate term besides
+/// a single outer correlation (avoids materializing an unfiltered full table
+/// scan into an `IN` list).
+fn rel_has_non_outer_filter_or_join(rel: &RelationExpr) -> bool {
+    fn pred_has_other(p: &RelationPredicate) -> bool {
+        match p {
+            RelationPredicate::And(parts) => parts.iter().any(pred_has_other),
+            RelationPredicate::Cmp {
+                op: RelationCmpOp::Eq,
+                right:
+                    RelationValueRef::RowId(RelationRowIdRef::Outer) | RelationValueRef::OuterColumn(_),
+                ..
+            }
+            | RelationPredicate::True => false,
+            _ => true,
+        }
+    }
+    match rel {
+        RelationExpr::Join { .. } | RelationExpr::Gather { .. } => true,
+        RelationExpr::Filter { input, predicate } => {
+            pred_has_other(predicate) || rel_has_non_outer_filter_or_join(input)
+        }
+        RelationExpr::Project { input, .. } => rel_has_non_outer_filter_or_join(input),
+        _ => false,
+    }
+}
+
+/// If `condition` references `__jazz_outer_row` exactly once, in a top-level
+/// conjoined `inner_col = __jazz_outer_row.<outer_col>` alongside at least one
+/// other conjunct (and no nested subquery nodes), return
+/// `Some((inner_col, outer_col, remaining_condition))`.
+fn extract_single_outer_eq(condition: &PolicyExpr) -> Option<(&str, &str, PolicyExpr)> {
+    fn is_outer_ref(v: &PolicyValue) -> Option<&str> {
+        match v {
+            PolicyValue::SessionRef(path) if path.len() == 2 && path[0] == "__jazz_outer_row" => {
+                Some(path[1].as_str())
+            }
+            _ => None,
+        }
+    }
+    fn count_outer_refs(expr: &PolicyExpr) -> Option<usize> {
+        Some(match expr {
+            PolicyExpr::Cmp { value, .. } | PolicyExpr::Contains { value, .. } => {
+                usize::from(is_outer_ref(value).is_some())
+            }
+            PolicyExpr::InList { values, .. } => {
+                values.iter().filter(|v| is_outer_ref(v).is_some()).count()
+            }
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                let mut total = 0usize;
+                for p in parts {
+                    total += count_outer_refs(p)?;
+                }
+                total
+            }
+            PolicyExpr::Not(inner) => count_outer_refs(inner)?,
+            PolicyExpr::Exists { .. }
+            | PolicyExpr::ExistsRel { .. }
+            | PolicyExpr::Inherits { .. }
+            | PolicyExpr::InheritsReferencing { .. }
+            | PolicyExpr::InheritsFrom { .. } => return None,
+            _ => 0,
+        })
+    }
+    if count_outer_refs(condition)? != 1 {
+        return None;
+    }
+    let mut flat: Vec<&PolicyExpr> = Vec::new();
+    fn flatten_and<'p>(expr: &'p PolicyExpr, out: &mut Vec<&'p PolicyExpr>) {
+        match expr {
+            PolicyExpr::And(parts) => {
+                for p in parts {
+                    flatten_and(p, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    flatten_and(condition, &mut flat);
+    let mut found: Option<(usize, &str, &str)> = None;
+    for (idx, part) in flat.iter().enumerate() {
+        if let PolicyExpr::Cmp {
+            column,
+            op: CmpOp::Eq,
+            value,
+        } = part
+            && let Some(outer_col) = is_outer_ref(value)
+        {
+            found = Some((idx, column.as_str(), outer_col));
+            break;
+        }
+    }
+    let (idx, inner_col, outer_col) = found?;
+    let rest: Vec<PolicyExpr> = flat
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| i != idx)
+        .map(|(_, p)| p.clone())
+        .collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let rest_expr = if rest.len() == 1 {
+        rest.into_iter().next().expect("one")
+    } else {
+        PolicyExpr::And(rest)
+    };
+    Some((inner_col, outer_col, rest_expr))
 }
 
 struct Src {
@@ -4715,6 +5089,23 @@ impl Ctx<'_> {
                     .then(|| literal.clone())
                     .flatten()
             })
+    }
+
+    /// Whether `expr` is a leaf comparison on a root column pinned by the
+    /// query's filters (or literal `True`), which may short-circuit a
+    /// surrounding `OR` without evaluating sibling subqueries.
+    fn arm_compares_pinned_column(&self, expr: &PolicyExpr, table: &Table, alias: &str) -> bool {
+        match expr {
+            PolicyExpr::True => true,
+            PolicyExpr::Cmp { column, .. }
+            | PolicyExpr::In { column, .. }
+            | PolicyExpr::InList { column, .. }
+            | PolicyExpr::IsNull { column }
+            | PolicyExpr::IsNotNull { column } => column_sql(table, alias, column)
+                .ok()
+                .is_some_and(|sql| self.pins.iter().any(|(pinned, _, _)| pinned == &sql)),
+            _ => false,
+        }
     }
 
     /// `body` with no pin in force: for operands that are a function's
