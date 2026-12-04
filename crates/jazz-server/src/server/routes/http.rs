@@ -4,7 +4,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -176,6 +176,10 @@ pub(super) async fn schema_hashes_handler(
     Ok(Json(SchemaSummaryResponse { schemas }))
 }
 
+/// Maximum number of recent bundle ids reported in the additive
+/// `X-Jazz-Bundle-Ids` response header on `GET /admin/migrations/graph`.
+const RECENT_BUNDLE_HEADER_LIMIT: usize = 32;
+
 /// Return whether two known schema hashes are connected by non-draft uploaded migrations.
 ///
 /// Requires a valid admin secret.
@@ -186,13 +190,27 @@ pub(super) async fn schema_hashes_handler(
 pub(super) async fn migration_graph_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<MigrationGraph>, Response> {
+) -> Result<(HeaderMap, Json<MigrationGraph>), Response> {
     require_admin(&state, &headers)?;
     let graph = state
         .catalogue
         .migration_graph(&state.catalogue_store)
         .map_err(read_failed("migration graph"))?;
-    Ok(Json(graph))
+    let mut response_headers = HeaderMap::new();
+    // Only advertise published bundle ids when the active runtime has already
+    // loaded the current catalogue generation, so a retry after a failed
+    // reload still POSTs `/admin/bundles` and triggers recovery reload.
+    if state.runtime().is_some() && state.runtime_catalogue_is_synced() {
+        let bundles = state
+            .catalogue_store
+            .recent_bundle_hexes(RECENT_BUNDLE_HEADER_LIMIT);
+        if !bundles.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&bundles.join(","))
+        {
+            response_headers.insert("x-jazz-bundle-ids", value);
+        }
+    }
+    Ok((response_headers, Json(graph)))
 }
 
 /// Every bundle the core has published, with its permissions: what an

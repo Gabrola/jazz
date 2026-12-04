@@ -137,7 +137,7 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         let registry_tables = initial.is_some() && app.is_some();
         Ok(Self {
             owner: Owner::open_on(
-                schema,
+                OpeningSchema::Compiled(schema),
                 file,
                 any_stored_catalogue,
                 app,

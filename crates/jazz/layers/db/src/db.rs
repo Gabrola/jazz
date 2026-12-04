@@ -1331,6 +1331,38 @@ async fn stored_schema<Driver: SqlConnection + Send>(
     jazz: &JazzSchema,
     names: &BTreeSet<String>,
 ) -> Result<Schema, Error> {
+    // Load existing secondary index definitions once so `physical.union` on
+    // reopen does not re-issue `CREATE INDEX IF NOT EXISTS` for already-present
+    // indexes.
+    let existing_indexes: Vec<(String, String)> = (async {
+        let mut statement = conn.prepare(
+            "SELECT tbl_name, name FROM sqlite_master WHERE type = 'index' AND name LIKE '%__ix(%'",
+            false,
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .await?
+            .collect::<_>()
+            .await
+    })
+    .await
+    .map_err(storage)?;
+    let mut indexes_by_table: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    for (tbl_name, idx_name) in existing_indexes {
+        let prefix = format!("{tbl_name}__ix(");
+        if let Some(cols) = idx_name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+            && !cols.is_empty()
+        {
+            indexes_by_table
+                .entry(tbl_name)
+                .or_default()
+                .push(cols.split(',').map(str::to_owned).collect());
+        }
+    }
     let mut tables = BTreeMap::new();
     for name in names {
         let columns: Vec<String> = (async {
@@ -1360,6 +1392,9 @@ async fn stored_schema<Driver: SqlConnection + Send>(
             })
             .collect();
         let mut table = Table::stored_only(name.clone(), columns);
+        if let Some(existing) = indexes_by_table.remove(name) {
+            table.indexes = existing;
+        }
         // A large-capable column is one the large-value refcount triggers
         // watch (`large::triggers`): its kind comes from the schemas unioned
         // in.
@@ -2181,7 +2216,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
             ddl.push_str(&physical.union(&schema)?);
-            execute_script(&conn, &ddl).await?;
+            if !ddl.is_empty() {
+                execute_script(&conn, &ddl).await?;
+            }
             physical
         };
         names.admit(&conn, &schema).await?;
@@ -4795,6 +4832,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         {
             let inner = self.inner.without_overlay();
             let version = schema.version_id();
+            // Fresh-store genesis deployments pass `target` right after
+            // `open_initialized` already admitted the exact same structural
+            // schema as `owner`: skip redundant name resolution, union DDL,
+            // and catalogue encoding when no lenses are being admitted.
+            if lenses.is_empty()
+                && inner.names().get(&version).is_some()
+                && inner.owner().jazz.version_id() == version
+                && !schema.public_schema().is_empty()
+                && crate::catalogue::structural_hash(inner.owner().jazz.public_schema())
+                    == crate::catalogue::structural_hash(schema.public_schema())
+            {
+                return Ok(());
+            }
             let mut defaults = BTreeMap::new();
             let mut copies = BTreeMap::new();
             for lens in lenses.iter().filter(|lens| lens.target == version) {

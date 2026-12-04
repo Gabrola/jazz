@@ -295,6 +295,11 @@ impl ServerBuilder {
         store.set_app(self.app_id.to_string());
         let (catalogue_store, latest_catalogue_schema) = self.build_catalogue_store(&store)?;
         let core_server_shell = self.build_core_server_shell(latest_catalogue_schema, &store)?;
+        let runtime_catalogue_generation = if core_server_shell.is_some() {
+            catalogue_store.generation()
+        } else {
+            0
+        };
 
         let accounts = Some(crate::server::accounts::AccountRegistryOwner::open(
             store.sql()?,
@@ -316,6 +321,9 @@ impl ServerBuilder {
             max_websocket_connections: self.max_websocket_connections,
             store: Some(store),
             runtime_catalogue_publication: tokio::sync::Mutex::new(()),
+            runtime_catalogue_generation: std::sync::atomic::AtomicU64::new(
+                runtime_catalogue_generation,
+            ),
             #[cfg(test)]
             panic_during_shutdown_for_test: Default::default(),
             #[cfg(any(test, feature = "test"))]
@@ -375,19 +383,22 @@ impl ServerBuilder {
             return Ok(Some(store.start_runtime(schema.clone(), role, false)?));
         }
 
-        let (schema, dynamic) = match &self.schema_mode {
-            ServerSchemaMode::Fixed(schema) => (Some(schema.clone()), false),
-            ServerSchemaMode::Dynamic => (latest_catalogue_schema, true),
-        };
-        let Some(schema) = schema else {
-            return Ok(None);
-        };
-        let schema = jazz::schema::JazzSchema::new(&schema)
-            .map_err(|error| format!("failed to build server shell schema: {error}"))?;
-        // The newest published schema may never have reached the shell store
-        // (published without a lens, or its lens bridge failed). A dynamic
-        // server then reopens with the store's own current schema.
-        Ok(Some(store.start_runtime(schema, role, dynamic)?))
+        match &self.schema_mode {
+            ServerSchemaMode::Fixed(schema) => {
+                let schema = jazz::schema::JazzSchema::new(schema)
+                    .map_err(|error| format!("failed to build server shell schema: {error}"))?;
+                Ok(Some(store.start_runtime(schema, role, false)?))
+            }
+            ServerSchemaMode::Dynamic => {
+                let Some(schema) = latest_catalogue_schema else {
+                    return Ok(None);
+                };
+                // On reopen, the store's own admitted genesis / head revision
+                // opens directly inside `Owner::open_on`, so avoid compiling
+                // `latest_catalogue_schema` unless the store has neither.
+                Ok(Some(store.start_stored_runtime(schema, role)?))
+            }
+        }
     }
 
     /// The storage to open ([`ShellStorage`]).

@@ -917,6 +917,7 @@ async function applyBundle(
       serverUrl: origin,
       adminSecret: options.adminSecret,
       allowDroppingHistory: options.allowDroppingHistory,
+      skipIfBundlePresent: true,
     },
     options.loaded,
   ).catch((error: unknown) => {
@@ -3632,6 +3633,12 @@ const testHarnessOptions = new WeakSet<CreateJazzOptions>();
 
 /** What the Rust loader made of each options' bindings and permissions file, once checked. */
 const compiled = new WeakMap<CreateJazzOptions, LoadedBackendApp>();
+/**
+ * Memoizes `loadBackendApp` across fresh `CreateJazzOptions` object literals
+ * sharing the same `(app, permissions)` object references (e.g. module hot
+ * reload or multiple `createJazz({ app, permissions, store: memory() })` calls).
+ */
+const compiledByInputs = new WeakMap<object, WeakMap<object, LoadedBackendApp>>();
 
 /** The checked permissions of options {@link compiledApp} has loaded. */
 function compiledPermissionsOf(options: CreateJazzOptions): CompiledPermissionsMap {
@@ -3667,12 +3674,23 @@ async function compiledApp(options: CreateJazzOptions): Promise<LoadedBackendApp
       'createJazz: `permissions` must be the app\'s jazz.permissions.json, imported as JSON: `import permissions from "./jazz.permissions.json" with { type: "json" }`.',
     );
   }
-  let loaded;
-  try {
-    loaded = await loadBackendApp(bound, JSON.stringify(permissions));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`createJazz: ${message}`, { cause: error });
+  const appKey = typeof options.app === "object" && options.app !== null ? options.app : null;
+  let loaded = appKey ? compiledByInputs.get(appKey)?.get(permissions) : undefined;
+  if (!loaded) {
+    try {
+      loaded = await loadBackendApp(bound, JSON.stringify(permissions));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`createJazz: ${message}`, { cause: error });
+    }
+    if (appKey) {
+      let byPermissions = compiledByInputs.get(appKey);
+      if (!byPermissions) {
+        byPermissions = new WeakMap();
+        compiledByInputs.set(appKey, byPermissions);
+      }
+      byPermissions.set(permissions, loaded);
+    }
   }
   // Like the Rust runtime, check the current schema's system tables. They
   // also carry forward into versions that remove their encryption declarations.

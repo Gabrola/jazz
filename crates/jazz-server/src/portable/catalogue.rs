@@ -7,6 +7,7 @@
 #[cfg(all(test, feature = "native"))]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use jazz::catalogue::{
     BundleId, CatalogueBundle, CatalogueLens, CataloguePut, CatalogueRows, Permissions,
@@ -84,7 +85,7 @@ pub struct PublishedMigration {
 /// A deployment staged against one catalogue index: the rows it adds and
 /// what it answers.
 pub struct StagedDeployment {
-    expected: CatalogueIndex,
+    expected: Arc<CatalogueIndex>,
     /// The rows the deployment adds, applied with its admission.
     pub put: CataloguePut,
     pub response: DeploymentResponse,
@@ -94,6 +95,12 @@ impl StagedDeployment {
     /// The index this deployment was staged against: a host commits it
     /// only while its catalogue still reads the same.
     pub fn expected(&self) -> &CatalogueIndex {
+        &self.expected
+    }
+
+    /// Shared handle to [`Self::expected`] for O(1) identity checks.
+    #[cfg(feature = "native")]
+    pub(crate) fn expected_arc(&self) -> &Arc<CatalogueIndex> {
         &self.expected
     }
 
@@ -183,6 +190,32 @@ impl CatalogueIndex {
         self.schemas.get(hash)
     }
 
+    /// Every known schema, in no particular order.
+    pub(crate) fn known_schemas(&self) -> impl Iterator<Item = &Schema> {
+        self.schemas.values()
+    }
+
+    /// Whether `hash` has been admitted into the store's runtime catalogue.
+    pub(crate) fn is_admitted(&self, hash: &SchemaHash) -> bool {
+        self.admitted.contains(hash)
+    }
+
+    /// Whether `bundle` is already published in the catalogue.
+    pub(crate) fn contains_bundle(&self, bundle: &BundleId) -> bool {
+        self.bundles.iter().any(|known| known.id == *bundle)
+    }
+
+    /// Up to `limit` most recently published bundle ids as hex strings.
+    #[cfg(feature = "native")]
+    pub(crate) fn recent_bundle_hexes(&self, limit: usize) -> Vec<String> {
+        self.bundles
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|bundle| bundle.id.to_hex())
+            .collect()
+    }
+
     /// Every published (non-draft) lens, in no particular order.
     pub fn known_lenses(&self) -> impl Iterator<Item = &Lens> {
         self.lenses.values()
@@ -265,7 +298,31 @@ impl CatalogueIndex {
         prepared: &PreparedDeployment,
         now: u64,
     ) -> Result<StagedDeployment, jazz::db::Error> {
-        let expected = self.clone();
+        Arc::new(self.clone()).stage_deployment_arc(prepared, now)
+    }
+
+    /// Stage an unchanged deployment whose target schema and bundle are
+    /// already published in `self`, without cloning `CatalogueIndex`.
+    pub(crate) fn stage_unchanged_arc(self: &Arc<Self>, bundle: BundleId) -> StagedDeployment {
+        StagedDeployment {
+            expected: Arc::clone(self),
+            put: CataloguePut::default(),
+            response: DeploymentResponse {
+                changed: false,
+                published: PublishedArtifacts::default(),
+                bundle: bundle.to_hex(),
+                warnings: Vec::new(),
+            },
+        }
+    }
+
+    /// [`Self::stage_deployment`] sharing `self` via [`Arc`] without cloning.
+    pub(crate) fn stage_deployment_arc(
+        self: &Arc<Self>,
+        prepared: &PreparedDeployment,
+        now: u64,
+    ) -> Result<StagedDeployment, jazz::db::Error> {
+        let expected = Arc::clone(self);
         let mut put = CataloguePut::default();
         let mut published = PublishedArtifacts::default();
         for schema in prepared.schemas() {

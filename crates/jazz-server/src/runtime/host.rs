@@ -225,7 +225,7 @@ pub(super) enum Work {
 /// What the runtime is opened with.
 #[derive(Clone)]
 pub(super) struct Runtime {
-    pub(super) schema: JazzSchema,
+    pub(super) schema: OpeningSchema,
     pub(super) any_stored_catalogue: bool,
 }
 
@@ -860,6 +860,18 @@ impl AppStore {
         self.start(schema, role, any_stored_catalogue, false)
     }
 
+    /// Open the runtime on this store from its stored catalogue, compiling
+    /// `fallback` lazily only if the store holds neither a current revision nor
+    /// an admitted genesis schema.
+    pub(crate) fn start_stored_runtime(
+        &self,
+        fallback: jazz::tools::public_schema::Schema,
+        role: NodeRole,
+    ) -> Result<ServerRuntimeHandle, String> {
+        self.start_with_catalogue(OpeningSchema::Fallback(fallback), role, true, false, None)
+            .map_err(String::from)
+    }
+
     pub(super) fn start(
         &self,
         schema: JazzSchema,
@@ -867,8 +879,14 @@ impl AppStore {
         any_stored_catalogue: bool,
         owns_store: bool,
     ) -> Result<ServerRuntimeHandle, String> {
-        self.start_with_catalogue(schema, role, any_stored_catalogue, owns_store, None)
-            .map_err(String::from)
+        self.start_with_catalogue(
+            OpeningSchema::Compiled(schema),
+            role,
+            any_stored_catalogue,
+            owns_store,
+            None,
+        )
+        .map_err(String::from)
     }
 
     pub(crate) fn start_deployment(
@@ -877,12 +895,18 @@ impl AppStore {
         change: CatalogueChange,
         kept: crate::portable::deployment::KeptValues,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
-        self.start_with_catalogue(schema, NodeRole::Core, true, false, Some((change, kept)))
+        self.start_with_catalogue(
+            OpeningSchema::Compiled(schema),
+            NodeRole::Core,
+            true,
+            false,
+            Some((change, kept)),
+        )
     }
 
     fn start_with_catalogue(
         &self,
-        schema: JazzSchema,
+        schema: OpeningSchema,
         role: NodeRole,
         any_stored_catalogue: bool,
         owns_store: bool,

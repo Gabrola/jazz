@@ -1289,6 +1289,43 @@ fn schema_encrypts<'a>(mut table_names: impl Iterator<Item = &'a str>) -> bool {
     table_names.any(|name| name == jazz::tools::deployment::artifact::system_tables::MEMBERS)
 }
 
+/// How a runtime's fallback schema arrives at [`Owner::open_on`]: either
+/// already compiled or a public [`jazz::tools::public_schema::Schema`] compiled
+/// lazily only when the store has neither a current revision nor an admitted
+/// genesis schema.
+#[derive(Clone)]
+pub(super) enum OpeningSchema {
+    Compiled(JazzSchema),
+    #[cfg(feature = "native")]
+    Fallback(jazz::tools::public_schema::Schema),
+}
+
+impl OpeningSchema {
+    fn into_compiled(self) -> Result<JazzSchema, CatalogueApplyError> {
+        match self {
+            Self::Compiled(schema) => Ok(schema),
+            #[cfg(feature = "native")]
+            Self::Fallback(schema) => JazzSchema::new(&schema).map_err(|error| {
+                CatalogueApplyError::Failed(format!("server shell schema: {error}"))
+            }),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    fn encrypts(&self) -> bool {
+        match self {
+            Self::Compiled(schema) => {
+                schema_encrypts(schema.tables().iter().map(|table| table.name.as_str()))
+            }
+            Self::Fallback(schema) => schema_encrypts(
+                schema
+                    .keys()
+                    .map(jazz::tools::public_schema::TableName::as_str),
+            ),
+        }
+    }
+}
+
 impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// Open the runtime on `file` with the native host's chunk store (see
     /// [`Self::open_on`]): a network one gets its I/O runner, which wakes
@@ -1296,7 +1333,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     #[cfg(feature = "native")]
     #[allow(clippy::too_many_arguments)]
     fn open(
-        schema: JazzSchema,
+        schema: OpeningSchema,
         file: StoreFile<C>,
         chunk_store: Option<ChunkStoreChoice>,
         wake: std_mpsc::Sender<Work>,
@@ -1309,11 +1346,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             of an app's store: open the store for an app (`set_app`) with its host tables";
         if (!registry_available || app.is_none())
             && let Some((change, _)) = &initial
-            && std::iter::once(&schema)
-                .chain(change.admit.iter().map(|(schema, _)| schema))
-                .any(|schema| {
+            && (schema.encrypts()
+                || change.admit.iter().any(|(schema, _)| {
                     schema_encrypts(schema.tables().iter().map(|table| table.name.as_str()))
-                })
+                }))
         {
             return Err(CatalogueApplyError::Rejected(REGISTRY_REQUIRED.to_owned()));
         }
@@ -1368,7 +1404,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// whose registry lives in this store: the deployment and the registry
     /// commit together or not at all.
     fn open_on(
-        schema: JazzSchema,
+        schema: OpeningSchema,
         file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
@@ -1379,10 +1415,14 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         let rows =
             block_on(file.catalogue()).map_err(|error| format!("read catalogue: {error}"))?;
         let stored = any_stored_catalogue
-            || rows
-                .schemas
-                .iter()
-                .any(|stored| stored.version == Some(schema.version_id()));
+            || match &schema {
+                OpeningSchema::Compiled(compiled) => rows
+                    .schemas
+                    .iter()
+                    .any(|stored| stored.version == Some(compiled.version_id())),
+                #[cfg(feature = "native")]
+                OpeningSchema::Fallback(_) => true,
+            };
         let head = rows.head().filter(|_| stored);
         let compile = |hash: &jazz::tools::public_schema::SchemaHash| {
             let structural = rows
@@ -1399,7 +1439,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 &head.permissions.clone().into_iter().collect(),
             )?,
             (None, Some(genesis)) => compile(&genesis.hash)?,
-            (None, None) => schema,
+            (None, None) => schema.into_compiled()?,
         };
         let config = configure(config(current));
         let db = match initial {
@@ -3975,7 +4015,7 @@ mod tests {
         };
         let (wake, _receiver) = std_mpsc::channel();
         let result = Owner::open(
-            schema(),
+            OpeningSchema::Compiled(schema()),
             block_on(StoreFile::memory()).unwrap(),
             None,
             wake,

@@ -246,4 +246,33 @@ describe("createJazz validates and opens encrypted apps with keyless hooks", () 
       fetch.mockRestore();
     }
   });
+
+  it("memoizes compiled backend app across fresh createJazz options literals sharing (app, permissions)", async () => {
+    await inProject();
+    const sharedApp = testApp(notes);
+    const sharedPermissions = { format: 1, tables: { notes: { read: "true" } } };
+    const codegen = await import("../dev/codegen-napi.js");
+    const spy = vi.spyOn(codegen, "loadBackendApp");
+    try {
+      const first = createJazz({
+        app: sharedApp,
+        permissions: sharedPermissions,
+        store: memory(),
+      });
+      cleanups.push(() => first.close());
+      await first.ready();
+
+      const second = createJazz({
+        app: sharedApp,
+        permissions: sharedPermissions,
+        store: memory(),
+      });
+      cleanups.push(() => second.close());
+      await second.ready();
+
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
