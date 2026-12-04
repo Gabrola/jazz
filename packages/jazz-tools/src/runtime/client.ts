@@ -328,6 +328,16 @@ export interface Runtime {
     tier?: string | null,
     options_json?: string | null,
   ): Promise<any>;
+  /**
+   * @internal Zero-JSON fast path for flat runtime queries already translated
+   * to a plain parsed query object (no `relation_ir`).
+   */
+  queryParsed?(
+    parsed: Record<string, unknown>,
+    session_json?: string | null,
+    tier?: string | null,
+    options_json?: string | null,
+  ): Promise<any>;
   createSubscription(
     query_json: string,
     session_json?: string | null,
@@ -2156,6 +2166,36 @@ export class JazzClient {
    */
   async query(query: string, options?: QueryExecutionOptions, session?: Session): Promise<Row[]> {
     return this.queryInternal(query, publicQueryExecutionOptions(options), session);
+  }
+
+  /** @internal */
+  hasParsedQuery(): boolean {
+    return typeof this.runtime.queryParsed === "function";
+  }
+
+  /** @internal */
+  async queryParsedInternal(
+    parsed: Record<string, unknown>,
+    options?: InternalQueryExecutionOptions,
+    session?: Session,
+  ): Promise<Row[]> {
+    const preparation = options?.openTransactionId
+      ? this.transactionPreparations.get(options.openTransactionId)?.pending
+      : undefined;
+    if (preparation) await preparation;
+    const normalizedOptions = this.normalizeQueryExecutionOptions(options);
+    const effectiveSession = session ?? this.resolvedSession;
+    const sessionJson = effectiveSession
+      ? JSON.stringify(serializeRuntimeSession(effectiveSession))
+      : undefined;
+    const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
+    const results = await this.runtime.queryParsed!(
+      parsed,
+      sessionJson,
+      normalizedOptions.tier,
+      optionsJson,
+    );
+    return results as Row[];
   }
 
   /** @internal */

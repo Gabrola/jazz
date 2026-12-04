@@ -495,23 +495,26 @@ describe("embedded direct backend bridge (memory & sqlite)", () => {
     expect((await jazz.db.one(app.items.where({ id: row.id })))?.title).toBe("hello");
 
     const parseSpy = vi.spyOn(JSON, "parse");
+    const stringifySpy = vi.spyOn(JSON, "stringify");
     try {
       parseSpy.mockClear();
+      stringifySpy.mockClear();
       const fetched = await jazz.db.one(app.items.where({ id: row.id }));
       expect(fetched?.title).toBe("hello");
-      // 1 parse in translateQuery/builder + 1 parse in EmbeddedBackendRuntime.query
-      // (previously 6 parses in EmbeddedBackendRuntime.query alone).
-      expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(2);
+      // Flat reads on embedded backend avoid both builder and runtime JSON round-trips.
+      expect(parseSpy.mock.calls.length).toBe(0);
+      expect(stringifySpy.mock.calls.length).toBe(0);
 
       parseSpy.mockClear();
       const unsub = jazz.db.subscribe(app.items.where({ id: row.id }), () => {});
       try {
-        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(2);
+        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(1);
       } finally {
         unsub();
       }
     } finally {
       parseSpy.mockRestore();
+      stringifySpy.mockRestore();
     }
   });
 });

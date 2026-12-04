@@ -3271,10 +3271,32 @@ export class NativeRuntimeAdapter implements Runtime {
   ): Promise<unknown> {
     if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
     assertSupportedReadOptions(tier, optionsJson);
+    const parsedQuery = parseRuntimeQuery(queryJson);
+    return this.queryFromParsed(parsedQuery, queryJson, sessionJson, tier, optionsJson);
+  }
+
+  async queryParsed(
+    parsedQuery: ParsedRuntimeQuery,
+    sessionJson?: string | null,
+    tier?: string | null,
+    optionsJson?: string | null,
+  ): Promise<unknown> {
+    if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
+    assertSupportedReadOptions(tier, optionsJson);
+    const rawQueryJson = parsedQuery.relation_ir != null ? JSON.stringify(parsedQuery) : "";
+    return this.queryFromParsed(parsedQuery, rawQueryJson, sessionJson, tier, optionsJson);
+  }
+
+  private async queryFromParsed(
+    parsedQuery: ParsedRuntimeQuery,
+    queryJson: string,
+    sessionJson?: string | null,
+    tier?: string | null,
+    optionsJson?: string | null,
+  ): Promise<unknown> {
     this.noteFirstLoadWait(optionsJson);
     assertTransactionReadOpen(optionsJson, this.pendingTxs, this.completedTxs);
     const session = readSession(sessionJson);
-    const parsedQuery = parseRuntimeQuery(queryJson);
     assertNoUnsupportedPermissionIntrospectionFromParsed(parsedQuery);
     addNestedOuterColumnsInPlace(parsedQuery);
     const pendingTx = pendingTxFromOptions(optionsJson, this.pendingTxs);

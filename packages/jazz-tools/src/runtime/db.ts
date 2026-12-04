@@ -68,7 +68,7 @@ import {
   type RuntimeTokenOptions,
 } from "./runtime-source.js";
 import type { AuthFailureReason } from "./auth-state.js";
-import { translateQuery } from "./query-adapter.js";
+import { translateQuery, translateQueryToObject } from "./query-adapter.js";
 import { resolveQueryOutputTable } from "./query-output-table.js";
 import { applyColumnTransforms, createRowTransformer, transformRow } from "./row-transformer.js";
 import {
@@ -323,8 +323,25 @@ export interface QueryBuilder<T> {
   readonly _columnTransformsByTable?: ColumnTransformRegistry;
   /** Build and return the query as JSON */
   _build(): string;
+  /**
+   * @internal Optional zero-JSON fast path returning the raw built object for
+   * flat queries (no includes, hops, gather, or union).
+   */
+  _buildFlatObject?(): Record<string, unknown> | undefined;
   /** @internal Phantom brand — enables TypeScript to infer T from usage */
   readonly _rowType: T;
+}
+
+function readBuiltQuery<T>(query: QueryBuilder<T>): {
+  builderJson?: string;
+  builtQuery: NormalizedBuiltQuery;
+} {
+  const flat = query._buildFlatObject?.();
+  if (flat !== undefined) {
+    return { builtQuery: normalizeBuiltQuery(flat) };
+  }
+  const builderJson = query._build();
+  return { builderJson, builtQuery: normalizeBuiltQuery(JSON.parse(builderJson)) };
 }
 
 export type BranchValue = string | number | bigint;
@@ -2427,8 +2444,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { preparation, openTransactionId } = this.requireBinding("query");
     if (preparation.pending || preparation.failed) await preparation.drain();
     const client = this.resolveClient(query._schema);
-    const builderJson = query._build();
-    const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
+    const { builderJson, builtQuery } = readBuiltQuery(query);
     const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
     const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
     const prepared = prepareTransformRead(query, builtQuery, outputTable);
@@ -2439,21 +2455,30 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const queryOptions =
       normalizeViewOptions(query._schema, builtQuery.table, lowerPublicDbQueryOptions(options)) ??
       {};
-    const rows = await client.queryInternal(
-      translateQuery(builderJson, planningSchema, prepared.physical, builtQuery),
-      {
-        ...queryOptions,
-        openTransactionId,
-      },
-      this.context?.readSession,
-    );
-    return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
-      client.queryInternal(
+    const txOptions = {
+      ...queryOptions,
+      openTransactionId,
+    };
+    const executePhysical = (physical: NormalizedBuiltQuery) => {
+      if (client.hasParsedQuery?.()) {
+        const translated = translateQueryToObject(
+          builderJson,
+          planningSchema,
+          physical,
+          builtQuery,
+        );
+        if (!translated.hasRelationIr) {
+          return client.queryParsedInternal(translated.query, txOptions, this.context?.readSession);
+        }
+      }
+      return client.queryInternal(
         translateQuery(builderJson, planningSchema, physical, builtQuery),
-        { ...queryOptions, openTransactionId },
+        txOptions,
         this.context?.readSession,
-      ),
-    );
+      );
+    };
+    const rows = await executePhysical(prepared.physical);
+    return finishRead(query, builtQuery, outputTable, prepared, rows, executePhysical);
   }
 
   /**
@@ -4651,6 +4676,10 @@ export class Db {
     }
   }
 
+  #needsEncryptionReadiness(): boolean {
+    return Boolean(this.config?.encryption?.app && !isThinDb(this) && !this.encryptionReadable);
+  }
+
   #encryptionReadiness(wasmQuery: string): Promise<void> | undefined {
     const app = this.config?.encryption?.app;
     if (!app || isThinDb(this) || this.encryptionReadable) return;
@@ -4689,18 +4718,26 @@ export class Db {
       ? this.connection.initialExplicitOfflineState()
       : null;
     if (initialOfflineState) await initialOfflineState;
-    const builderJson = query._build();
-    const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
+    const { builderJson, builtQuery } = readBuiltQuery(query);
     const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
     const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
     const prepared = prepareTransformRead(query, builtQuery, outputTable);
     const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
-    const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical, builtQuery);
     const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
     const context = this.getAccessContext();
     const effectiveTier = resolveEffectiveQueryExecutionOptions(this.config, queryOptions).tier;
+    const needsEncryption = encryptionDeadline !== undefined && this.#needsEncryptionReadiness();
+    const useParsedFastPath =
+      !needsEncryption && !usesRelationTraversal && client.hasParsedQuery?.() === true;
+    const translated = useParsedFastPath
+      ? translateQueryToObject(builderJson, planningSchema, prepared.physical, builtQuery)
+      : undefined;
+    const wasmQuery =
+      translated && !translated.hasRelationIr
+        ? undefined
+        : translateQuery(builderJson, planningSchema, prepared.physical, builtQuery);
     const readable =
-      encryptionDeadline === undefined ? undefined : this.#encryptionReadiness(wasmQuery);
+      needsEncryption && wasmQuery !== undefined ? this.#encryptionReadiness(wasmQuery) : undefined;
     if (encryptionDeadline !== undefined && readable) {
       const remaining = Math.max(0, encryptionDeadline - Date.now());
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4726,16 +4763,26 @@ export class Db {
     }
     await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
     const rows =
-      context || usesRelationTraversal
-        ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
-        : await client.queryInternal(wasmQuery, queryOptions);
-    return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
-      client.queryInternal(
+      translated && !translated.hasRelationIr
+        ? context
+          ? await client.queryParsedInternal(translated.query, queryOptions, context.readSession)
+          : await client.queryParsedInternal(translated.query, queryOptions)
+        : context || usesRelationTraversal
+          ? await client.queryInternal(wasmQuery!, queryOptions, context?.readSession)
+          : await client.queryInternal(wasmQuery!, queryOptions);
+    return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) => {
+      if (useParsedFastPath) {
+        const rerun = translateQueryToObject(builderJson, planningSchema, physical, builtQuery);
+        if (!rerun.hasRelationIr) {
+          return client.queryParsedInternal(rerun.query, queryOptions, context?.readSession);
+        }
+      }
+      return client.queryInternal(
         translateQuery(builderJson, planningSchema, physical, builtQuery),
         queryOptions,
         context?.readSession,
-      ),
-    );
+      );
+    });
   }
 
   /**
@@ -4900,8 +4947,7 @@ export class Db {
     // misleading empty opening or perturbing maintained-view registration.
     const initialReadiness = this.connection.initialExplicitOfflineState();
     const manager = new SubscriptionManager<T>();
-    const builderJson = query._build();
-    const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
+    const { builderJson, builtQuery } = readBuiltQuery(query);
     const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
     const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
     let prepared = prepareTransformRead(query, builtQuery, outputTable);

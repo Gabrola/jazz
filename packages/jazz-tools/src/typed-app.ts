@@ -890,6 +890,7 @@ export class TypedTableQueryBuilder<
   declare readonly _streamingUpdateType: TableStreamingUpdateFromMeta<TMeta>;
   private _conditions: BuiltCondition[] = [];
   private _includes: Partial<BuilderInclude<TMeta>> = {};
+  private _hasIncludes = false;
   private _requireIncludes = false;
   private _select?: string[] | Record<string, LargeValuePage>;
   private _partialSelect?: Record<string, LargeValuePage>;
@@ -960,6 +961,7 @@ export class TypedTableQueryBuilder<
     this._rejectUnsupportedUnionModifier("include(...)");
     const clone = this._clone<TInclude & NewInclude, TSelection, TRequired, TDeleted>();
     clone._includes = { ...this._includes, ...relations };
+    clone._hasIncludes = true;
     return clone;
   }
 
@@ -1129,6 +1131,30 @@ export class TypedTableQueryBuilder<
     return clone;
   }
 
+  _buildFlatObject(): Record<string, unknown> | undefined {
+    if (this._hasIncludes || this._unionVal || this._gatherVal || this._hops.length > 0) {
+      return undefined;
+    }
+    for (let i = 0; i < this._conditions.length; i += 1) {
+      const value = this._conditions[i]!.value;
+      if (typeof value === "number" && !Number.isFinite(value)) return undefined;
+    }
+    return {
+      table: this._table,
+      conditions: this._conditions,
+      includes: this._includes,
+      __jazz_requireIncludes: this._requireIncludes || undefined,
+      select: this._select,
+      ...(this._partialSelect ? { partialSelect: this._partialSelect } : {}),
+      orderBy: this._orderBys,
+      limit: this._limitVal,
+      offset: this._offsetVal,
+      includeDeleted: this._includeDeleted || undefined,
+      hops: this._hops,
+      gather: undefined,
+    };
+  }
+
   _build(): string {
     return JSON.stringify(
       {
@@ -1169,6 +1195,7 @@ export class TypedTableQueryBuilder<
     >(this._table, this._schema, this._columnTransforms, this._columnTransformsByTable);
     clone._conditions = [...this._conditions];
     clone._includes = { ...this._includes } as Partial<BuilderInclude<TMeta>>;
+    clone._hasIncludes = this._hasIncludes;
     clone._requireIncludes = this._requireIncludes;
     clone._select = Array.isArray(this._select)
       ? [...this._select]
