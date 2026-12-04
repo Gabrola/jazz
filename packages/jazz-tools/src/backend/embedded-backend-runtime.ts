@@ -81,6 +81,7 @@ import {
   subscriptionOutputColumnsFromParsed,
   txIdFromContext,
   type EncodedBranchView,
+  type ParsedRuntimeQuery,
   type RuntimeSession,
   type SubscriptionOutputColumns,
 } from "../runtime/native-runtime/native-runtime-adapter.js";
@@ -489,17 +490,36 @@ export class EmbeddedBackendRuntime implements Runtime {
     this.assertOpen("Query");
     assertSupportedReadOptions(tier, optionsJson);
     const parsed = parseRuntimeQuery(queryJson);
+    return this.queryFromParsed(parsed, queryJson, sessionJson, tier, optionsJson);
+  }
+
+  async queryParsed(
+    parsed: ParsedRuntimeQuery,
+    sessionJson?: string | null,
+    tier?: string | null,
+    optionsJson?: string | null,
+  ): Promise<unknown> {
+    this.assertOpen("Query");
+    assertSupportedReadOptions(tier, optionsJson);
+    const rawQueryJson = parsed.relation_ir != null ? JSON.stringify(parsed) : "";
+    return this.queryFromParsed(parsed, rawQueryJson, sessionJson, tier, optionsJson);
+  }
+
+  private async queryFromParsed(
+    parsed: ParsedRuntimeQuery,
+    rawQueryJson: string,
+    sessionJson?: string | null,
+    tier?: string | null,
+    optionsJson?: string | null,
+  ): Promise<unknown> {
     assertNoUnsupportedPermissionIntrospectionFromParsed(parsed);
     addNestedOuterColumnsInPlace(parsed);
-    const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
+    const queryBytes = encodeParsedQuery(parsed, this.schema, rawQueryJson);
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
     const auth = readAuthFromSession(readSession(sessionJson));
     const includesDeleted = queryIncludesDeletedFromParsed(parsed);
-    const opts =
-      tier == null && !includesDeleted && optionsJson == null
-        ? "{}"
-        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
+    const opts = encodeReadOptionsJson(tier, includesDeleted, optionsJson);
     const reply = checkReply(
       await this.callBridge((reqId) =>
         this.bridge.query(reqId, queryBytes, opts, transaction, auth),
@@ -526,10 +546,7 @@ export class EmbeddedBackendRuntime implements Runtime {
     const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
     const auth = readAuthFromSession(readSession(sessionJson));
     const includesDeleted = queryIncludesDeletedFromParsed(parsed);
-    const opts =
-      tier == null && !includesDeleted && optionsJson == null
-        ? "{}"
-        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
+    const opts = encodeReadOptionsJson(tier, includesDeleted, optionsJson);
     const handle = this.nextHandle++;
     this.liveQueries.set(handle, {
       queryBytes,
@@ -1369,6 +1386,20 @@ export class EmbeddedBackendRuntime implements Runtime {
       }
     }
   }
+}
+
+function encodeReadOptionsJson(
+  tier: string | null | undefined,
+  includesDeleted: boolean,
+  optionsJson: string | null | undefined,
+): string {
+  if (!includesDeleted && optionsJson == null) {
+    if (tier == null) return "{}";
+    if (tier === "local-first") return '{"tier":"local-first"}';
+    if (tier === "remote") return '{"tier":"remote"}';
+    if (tier === "local-only") return '{"tier":"local-only"}';
+  }
+  return encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
 }
 
 function encodeViewOptions(ctx: WriteContextInfo): string {

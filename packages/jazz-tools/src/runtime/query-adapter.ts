@@ -169,7 +169,7 @@ function toRuntimeValue(value: unknown, columnType: ColumnType): object {
       if (!Number.isSafeInteger(value)) {
         throw new Error("BIGINT query values must be bigint or safe integer numbers");
       }
-      return { type: "BigInt", value: BigInt(value) };
+      return { type: "BigInt", value: BigInt(value).toString() };
     }
     if (columnType.type === "Double" || columnType.type === "Integer") {
       return { type: columnType.type, value };
@@ -179,12 +179,12 @@ function toRuntimeValue(value: unknown, columnType: ColumnType): object {
     if (columnType.type !== "BigInt") {
       throw new Error("Unexpected bigint value for non-BIGINT column");
     }
-    return { type: "BigInt", value };
+    return { type: "BigInt", value: value.toString() };
   }
   if (typeof value === "string") {
     if (columnType?.type === "BigInt") {
       try {
-        return { type: "BigInt", value: BigInt(value) };
+        return { type: "BigInt", value: BigInt(value).toString() };
       } catch {
         throw new Error("BIGINT query values must be signed integer strings");
       }
@@ -943,25 +943,23 @@ function toFlatConditions(
 }
 
 /**
- * Translate QueryBuilder JSON to runtime query JSON.
- *
- * @param builderJson JSON string from QueryBuilder._build()
- * @param schema WasmSchema for relation analysis
- * @returns JSON string for runtime query()
+ * Translate a normalized QueryBuilder payload into the runtime query object,
+ * without JSON-stringifying it. Used by {@link translateQuery} and by the
+ * zero-JSON fast path for flat reads.
  */
-export function translateQuery(
-  builderJson: string,
+export function translateQueryToObject(
+  builderJson: string | undefined,
   stored: WasmSchema,
   prepared?: ReturnType<typeof normalizeBuiltQuery>,
   rawBuilder?: ReturnType<typeof normalizeBuiltQuery>,
-): string {
+): { query: Record<string, unknown>; hasRelationIr: boolean } {
   // An encrypted column is compared by the plaintext type its code uses.
   const schema = plainSchema(stored);
-  const builder = prepared ?? normalizeBuiltQuery(JSON.parse(builderJson));
+  const builder = prepared ?? normalizeBuiltQuery(JSON.parse(builderJson!));
   const relations = cachedAnalyzeRelations(schema);
   const translated = usesNativeRelationFeatures(builder)
     ? translateBuilderToRelationIr(
-        rawBuilder ?? (prepared ? normalizeBuiltQuery(JSON.parse(builderJson)) : builder),
+        rawBuilder ?? (prepared ? normalizeBuiltQuery(JSON.parse(builderJson!)) : builder),
         relations,
         schema,
       )
@@ -980,28 +978,50 @@ export function translateQuery(
   });
 
   if (translated) {
-    return stringifyRuntimeQuery({
-      table: outputTable,
-      array_subqueries: arraySubqueries,
-      relation_ir: translated.relation,
-      ...(builder.includeDeleted ? { include_deleted: true } : {}),
-      ...(projectedColumns ? { select_columns: projectedColumns } : {}),
-    });
+    return {
+      hasRelationIr: true,
+      query: {
+        table: outputTable,
+        array_subqueries: arraySubqueries,
+        relation_ir: translated.relation,
+        ...(builder.includeDeleted ? { include_deleted: true } : {}),
+        ...(projectedColumns ? { select_columns: projectedColumns } : {}),
+      },
+    };
   }
 
   const orderBy = toRuntimeOrderBy(builder.orderBy);
   const clientLimit = typeof builder.limit === "number" ? builder.limit : undefined;
   const clientOffset = typeof builder.offset === "number" ? builder.offset : undefined;
-  const query = {
-    table: builder.table,
-    conditions: toFlatConditions(builder.conditions, schema, builder.table),
-    array_subqueries: arraySubqueries,
-    ...(builder.includeDeleted ? { include_deleted: true } : {}),
-    ...(projectedColumns ? { select_columns: projectedColumns } : {}),
-    ...(orderBy.length > 0 ? { order_by: orderBy } : {}),
-    ...(clientLimit !== undefined ? { limit: clientLimit } : {}),
-    ...(clientOffset !== undefined ? { offset: clientOffset } : {}),
+  return {
+    hasRelationIr: false,
+    query: {
+      table: builder.table,
+      conditions: toFlatConditions(builder.conditions, schema, builder.table),
+      array_subqueries: arraySubqueries,
+      ...(builder.includeDeleted ? { include_deleted: true } : {}),
+      ...(projectedColumns ? { select_columns: projectedColumns } : {}),
+      ...(orderBy.length > 0 ? { order_by: orderBy } : {}),
+      ...(clientLimit !== undefined ? { limit: clientLimit } : {}),
+      ...(clientOffset !== undefined ? { offset: clientOffset } : {}),
+    },
   };
+}
 
-  return stringifyRuntimeQuery(query);
+/**
+ * Translate QueryBuilder JSON to runtime query JSON.
+ *
+ * @param builderJson JSON string from QueryBuilder._build()
+ * @param schema WasmSchema for relation analysis
+ * @returns JSON string for runtime query()
+ */
+export function translateQuery(
+  builderJson: string | undefined,
+  stored: WasmSchema,
+  prepared?: ReturnType<typeof normalizeBuiltQuery>,
+  rawBuilder?: ReturnType<typeof normalizeBuiltQuery>,
+): string {
+  return stringifyRuntimeQuery(
+    translateQueryToObject(builderJson, stored, prepared, rawBuilder).query,
+  );
 }
