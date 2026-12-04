@@ -475,4 +475,43 @@ describe("embedded direct backend bridge (memory & sqlite)", () => {
     const after = await jazz.db.all(app.notes);
     expect(after.map((r) => r.body)).toEqual(["v3"]);
   });
+
+  it("parses runtime queryJson at most once per embedded query and subscription", async () => {
+    const app = testApp({
+      tables: {
+        items: { columns: { title: "string" } },
+      },
+    });
+    const jazz = await createJazz({
+      app,
+      permissions: { format: 1, tables: { items: { read: "true", insert: "true" } } },
+      store: memory(),
+    }).ready();
+    cleanups.push(() => jazz.close());
+
+    const row = await jazz.db.insert(app.items, { title: "hello" }).wait({ tier: "global" });
+
+    // Warm one read so any one-time initialization is excluded.
+    expect((await jazz.db.one(app.items.where({ id: row.id })))?.title).toBe("hello");
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      parseSpy.mockClear();
+      const fetched = await jazz.db.one(app.items.where({ id: row.id }));
+      expect(fetched?.title).toBe("hello");
+      // 1 parse in translateQuery/builder + 1 parse in EmbeddedBackendRuntime.query
+      // (previously 6 parses in EmbeddedBackendRuntime.query alone).
+      expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(2);
+
+      parseSpy.mockClear();
+      const unsub = jazz.db.subscribe(app.items.where({ id: row.id }), () => {});
+      try {
+        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(2);
+      } finally {
+        unsub();
+      }
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
 });

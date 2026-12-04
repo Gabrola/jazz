@@ -54,8 +54,8 @@ import {
 } from "../runtime/native-runtime/native-codec.js";
 import { unreadableTargetError } from "../runtime/native-runtime/native-error-code.js";
 import {
-  addNestedOuterColumns,
-  assertNoUnsupportedPermissionIntrospection,
+  addNestedOuterColumnsInPlace,
+  assertNoUnsupportedPermissionIntrospectionFromParsed,
   assertSupportedReadOptions,
   branchViewFromWriteContext,
   decodeSubscriptionDelta,
@@ -64,11 +64,12 @@ import {
   encodeCellsForRow,
   encodeCellsForStreamingPatch,
   encodeCellsForStreamingRow,
-  encodeQueryJson,
+  encodeParsedQuery,
   openTransactionIdFromOptions,
+  parseRuntimeQuery,
   parseUuid,
-  queryHasArraySubqueries,
-  queryIncludesDeleted,
+  queryHasArraySubqueriesFromParsed,
+  queryIncludesDeletedFromParsed,
   readOptions,
   readRelationSnapshot,
   readRowBatches,
@@ -77,7 +78,7 @@ import {
   rowsFromBatches,
   rowsFromRelationSnapshot,
   sessionFromWriteContext,
-  subscriptionOutputColumns,
+  subscriptionOutputColumnsFromParsed,
   txIdFromContext,
   type EncodedBranchView,
   type RuntimeSession,
@@ -487,23 +488,26 @@ export class EmbeddedBackendRuntime implements Runtime {
   ): Promise<unknown> {
     this.assertOpen("Query");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
-    const queryBytes = encodeQueryJson(coreQueryJson, this.schema);
+    const parsed = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsed);
+    addNestedOuterColumnsInPlace(parsed);
+    const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
     const auth = readAuthFromSession(readSession(sessionJson));
-    const opts = encodeJsonWithBytes(
-      readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson),
-    );
+    const includesDeleted = queryIncludesDeletedFromParsed(parsed);
+    const opts =
+      tier == null && !includesDeleted && optionsJson == null
+        ? "{}"
+        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
     const reply = checkReply(
       await this.callBridge((reqId) =>
         this.bridge.query(reqId, queryBytes, opts, transaction, auth),
       ),
     );
     const rowsBytes = reply.rows ?? new Uint8Array(0);
-    const projected = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
-    return queryHasArraySubqueries(coreQueryJson) || reply.relation === true
+    const projected = subscriptionOutputColumnsFromParsed(parsed, this.schema).rootColumns;
+    return queryHasArraySubqueriesFromParsed(parsed) || reply.relation === true
       ? rowsFromRelationSnapshot(readRelationSnapshot(rowsBytes), this.schema, projected)
       : rowsFromBatches(readRowBatches(rowsBytes), this.schema, projected);
   }
@@ -516,19 +520,22 @@ export class EmbeddedBackendRuntime implements Runtime {
   ): number {
     this.assertOpen("Subscription");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
-    const queryBytes = encodeQueryJson(coreQueryJson, this.schema);
+    const parsed = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsed);
+    addNestedOuterColumnsInPlace(parsed);
+    const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
     const auth = readAuthFromSession(readSession(sessionJson));
-    const opts = encodeJsonWithBytes(
-      readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson),
-    );
+    const includesDeleted = queryIncludesDeletedFromParsed(parsed);
+    const opts =
+      tier == null && !includesDeleted && optionsJson == null
+        ? "{}"
+        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
     const handle = this.nextHandle++;
     this.liveQueries.set(handle, {
       queryBytes,
       optionsJson: opts,
       auth,
-      outputColumns: subscriptionOutputColumns(coreQueryJson, this.schema),
+      outputColumns: subscriptionOutputColumnsFromParsed(parsed, this.schema),
       active: false,
     });
     return handle;
