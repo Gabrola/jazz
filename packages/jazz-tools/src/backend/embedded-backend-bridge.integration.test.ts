@@ -517,4 +517,56 @@ describe("embedded direct backend bridge (memory & sqlite)", () => {
       stringifySpy.mockRestore();
     }
   });
+
+  it("delivers live subscription deltas caused by a write before that write's promise resolves", async () => {
+    const app = testApp({
+      tables: {
+        items: {
+          columns: {
+            label: "string",
+          },
+        },
+      },
+    });
+    const permissions = {
+      format: 1,
+      tables: {
+        items: {
+          read: "true",
+          insert: "true",
+          update: "true",
+          delete: "true",
+        },
+      },
+    };
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+    }).ready();
+    cleanups.push(() => jazz.close());
+
+    const seen: string[][] = [];
+    const unsubscribe = jazz.db.subscribe(app.items, (rows) => {
+      seen.push(rows.map((row) => row.label).sort());
+    });
+    cleanups.push(async () => {
+      unsubscribe();
+    });
+
+    // Wait for initial empty snapshot, then issue back-to-back writes and
+    // assert immediately after each `await wait()` (with zero extra delay)
+    // that the live subscription callback has already observed the write.
+    const first = await jazz.db.insert(app.items, { label: "alpha" }).wait({ tier: "global" });
+    expect(seen.at(-1)).toEqual(["alpha"]);
+
+    await jazz.db.update(app.items, first.id, { label: "alpha-v2" }).wait({ tier: "global" });
+    expect(seen.at(-1)).toEqual(["alpha-v2"]);
+
+    const tx = await jazz.db.transaction((t) => {
+      t.insert(app.items, { label: "beta" });
+    });
+    await tx.wait({ tier: "global" });
+    expect(seen.at(-1)).toEqual(["alpha-v2", "beta"]);
+  });
 });

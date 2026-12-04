@@ -329,6 +329,24 @@ pub enum BackendSubEvent {
     },
 }
 
+/// Subscription event delivery sink on an embedded backend bridge: either an
+/// unbounded Tokio channel (for async Rust callers) or a direct callback
+/// invoked on the store thread (for N-API callers sharing a single FIFO
+/// `ThreadsafeFunction` with op replies).
+pub(super) enum BackendSubSink {
+    Channel(tokio_mpsc::UnboundedSender<BackendSubEvent>),
+    Callback(Arc<dyn Fn(BackendSubEvent) -> bool + Send + Sync>),
+}
+
+impl BackendSubSink {
+    fn send(&self, event: BackendSubEvent) -> bool {
+        match self {
+            Self::Channel(tx) => tx.send(event).is_ok(),
+            Self::Callback(cb) => cb(event),
+        }
+    }
+}
+
 /// Reply target for one [`BackendOp`]: either a `oneshot` channel (for Rust
 /// async callers) or a direct callback invoked on the store thread (for N-API
 /// callers, avoiding per-op Tokio tasks and `ThreadsafeFunction` allocations).
@@ -890,7 +908,7 @@ pub(super) struct BackendBridgeSession<C: jazz::storage::SqlConnection + Send> {
     transactions: BTreeMap<OpenTransactionId, BackendTransaction>,
     streams: BTreeMap<u64, BackendStream<C>>,
     parked: VecDeque<ParkedBackendOp>,
-    events: tokio_mpsc::UnboundedSender<BackendSubEvent>,
+    events: BackendSubSink,
 }
 
 impl<C: jazz::storage::SqlConnection + Send> BackendBridgeSession<C> {
@@ -1068,7 +1086,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         id: BackendBridgeId,
         bundle: BundleId,
         schema_hash: SchemaHash,
-        events: tokio_mpsc::UnboundedSender<BackendSubEvent>,
+        events: BackendSubSink,
     ) -> Result<Arc<HashMap<String, String>>, String> {
         let version = self
             .catalogue
@@ -1147,6 +1165,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         op: BackendOp,
         reply: BackendOpReply,
     ) -> bool {
+        let should_pump = self
+            .backend_bridges
+            .get(&id)
+            .is_some_and(|bridge| backend_op_pumps_events(&op, bridge));
         let ran_at = self.db.chunk_fetches_answered();
         let mut missing = false;
         let outcome = self.serve_backend_op(id, &op, &mut missing);
@@ -1159,6 +1181,12 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 .parked
                 .push_front(ParkedBackendOp { op, reply, ran_at });
             return true;
+        }
+        // Pump local subscription deltas strictly before sending the reply so
+        // callers sharing one FIFO sink observe subscription updates caused by
+        // a commit before its write promise resolves.
+        if should_pump && outcome.is_ok() {
+            self.pump_backend();
         }
         reply.send(outcome);
         false
@@ -1200,7 +1228,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                         keyless.strip_subscription_event(&sub.table, &mut event);
                     }
                     let (msg, last) = sub_event(sub_id, event);
-                    if bridge.events.send(msg).is_err() {
+                    if !bridge.events.send(msg) {
                         receiver_gone = true;
                         break;
                     }
@@ -1309,6 +1337,13 @@ fn sub_event(subscription: u64, event: SubscriptionEvent) -> (BackendSubEvent, b
             true,
         ),
     }
+}
+
+fn backend_op_pumps_events<C: jazz::storage::SqlConnection + Send>(
+    op: &BackendOp,
+    bridge: &BackendBridgeSession<C>,
+) -> bool {
+    !matches!(op, BackendOp::Unsubscribe { .. }) && backend_op_needs_tick(op, bridge)
 }
 
 fn backend_op_needs_tick<C: jazz::storage::SqlConnection + Send>(
@@ -2791,6 +2826,131 @@ mod tests {
             .unwrap()
             .expect_err("op after close must report Closed");
         assert_eq!(err.code, "Closed");
+        store.close().unwrap();
+    }
+
+    /// Subscription deltas caused by a subscribe, direct insert, or committed
+    /// transaction are pushed to the bridge's direct event sink strictly before
+    /// the corresponding op reply callback fires on the store thread.
+    #[tokio::test]
+    async fn bridge_pumps_subscription_deltas_before_write_replies() {
+        let (public, schema_hash, perms) = notes_schema();
+        let bundle = bundle_id(&schema_hash, &perms).expect("bundle id");
+        let compiled = JazzSchema::new(&public).expect("compile schema");
+        let store = AppStore::memory().expect("memory store");
+        let runtime = store
+            .start_runtime(compiled, NodeRole::Core, false)
+            .expect("start runtime");
+        let change = CatalogueChange {
+            put: CataloguePut {
+                schemas: vec![(public, 1)],
+                bundles: vec![(schema_hash, perms, 1)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        runtime
+            .apply_catalogue(change, Some(bundle))
+            .await
+            .expect("apply catalogue");
+
+        let trace = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let event_trace = Arc::clone(&trace);
+        let bridge = runtime
+            .open_backend_bridge_with_sink(
+                bundle,
+                schema_hash,
+                Arc::new(move |event| {
+                    if let BackendSubEvent::Delta { .. } = event {
+                        event_trace.lock().unwrap().push("event:delta");
+                    }
+                    true
+                }),
+            )
+            .await
+            .expect("open bridge with sink");
+
+        let run_sync = |op: BackendOp, label: &'static str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reply_trace = Arc::clone(&trace);
+            bridge.enqueue_with(op, move |outcome| {
+                reply_trace.lock().unwrap().push(label);
+                let _ = tx.send(outcome);
+            });
+            rx.recv().unwrap().expect(label)
+        };
+
+        // 1. Subscribe emits initial snapshot delta before subscribe reply.
+        run_sync(
+            BackendOp::Subscribe {
+                subscription: 1,
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                auth: BackendAuth::System,
+            },
+            "reply:subscribe",
+        );
+
+        // 2. Non-tx insert emits delta before insert reply.
+        let inserted = run_sync(
+            BackendOp::Insert {
+                table: "notes".to_owned(),
+                cells: encode_cells(&[
+                    ("owner", Value::String("alice".to_owned())),
+                    ("org", Value::String("acme".to_owned())),
+                    ("body", Value::String("first".to_owned())),
+                ]),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            },
+            "reply:insert",
+        );
+        let row = match inserted {
+            BackendReply::Written { row, .. } => row,
+            other => panic!("expected Written, got {other:?}"),
+        };
+
+        // 3. Transaction stages an update without firing a delta, then Commit
+        //    emits the delta strictly before commit reply.
+        let tx_id = "22222222222222222222222222222222".to_owned();
+        run_sync(
+            BackendOp::Begin {
+                transaction: tx_id.clone(),
+                kind: "mergeable".to_owned(),
+                auth: BackendAuth::System,
+            },
+            "reply:begin",
+        );
+        run_sync(
+            BackendOp::Update {
+                table: "notes".to_owned(),
+                row,
+                patch: encode_cells(&[("body", Value::String("updated".to_owned()))]),
+                options_json: "{}".to_owned(),
+                transaction: Some(tx_id.clone()),
+                auth: BackendAuth::System,
+            },
+            "reply:staged_update",
+        );
+        run_sync(BackendOp::Commit { transaction: tx_id }, "reply:commit");
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "event:delta",
+                "reply:subscribe",
+                "event:delta",
+                "reply:insert",
+                "reply:begin",
+                "reply:staged_update",
+                "event:delta",
+                "reply:commit",
+            ],
+            "subscription deltas must always precede the reply of the op that produced them"
+        );
+
+        bridge.close_async().await.unwrap();
         store.close().unwrap();
     }
 }

@@ -154,8 +154,7 @@ async function openInProcessCore(
   const tokenSecret = store.kind === "memory" ? newTokenSecret() : core.tokenSecret;
   return {
     ...connection,
-    openBackendBridge: (bundle, onEvent, onReply) =>
-      core.openBackendBridge(bundle, onEvent, onReply),
+    openBackendBridge: (bundle, onMessage) => core.openBackendBridge(bundle, onMessage),
     appSecret: adminSecret,
     ...(tokenSecret == null ? {} : { tokenSecret }),
   };

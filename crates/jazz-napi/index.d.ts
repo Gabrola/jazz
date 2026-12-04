@@ -62,9 +62,11 @@ export declare class JazzCore {
   /**
    * Open a direct in-process backend bridge pinned to `bundle`, bypassing
    * the synthetic WebSocket loop and duplicate in-memory replica for
-   * embedded `createJazz({ store: sqlite() | memory() })`.
+   * embedded `createJazz({ store: sqlite() | memory() })`. Both live
+   * subscription events and operation replies are delivered in strict FIFO
+   * causal order through `on_message`.
    */
-  openBackendBridge(bundle: string, onEvent: (err: Error | null, event: JazzCoreBackendSubEvent) => void, onReply: (err: Error | null, reply: JazzCoreBackendResult) => void): Promise<JazzCoreBackendBridge>
+  openBackendBridge(bundle: string, onMessage: (err: Error | null, message: JazzCoreBackendMessage) => void): Promise<JazzCoreBackendBridge>
   /** Close every session and the storage. */
   close(): Promise<void>
 }
@@ -72,8 +74,9 @@ export declare class JazzCore {
 /**
  * Direct non-wire in-process handle onto an embedded [`JazzCore`]'s
  * authoritative `Owner.db`. Every method enqueues synchronously onto the
- * store thread's FIFO channel and delivers its reply over a single persistent
- * `ThreadsafeFunction` without spawning per-operation Tokio tasks.
+ * store thread's FIFO channel and delivers both subscription events and
+ * replies over a single persistent `ThreadsafeFunction` without spawning
+ * per-operation or per-bridge Tokio tasks.
  */
 export declare class JazzCoreBackendBridge {
   /**
@@ -772,6 +775,16 @@ export interface JazzCoreBackendAuth {
   author?: Uint8Array
   /** Provider claims JSON object (for `"session"`). */
   claims?: any
+}
+
+/**
+ * Multiplexed message delivered in strict FIFO causal order over a single
+ * persistent `ThreadsafeFunction` shared by subscription events and op
+ * replies.
+ */
+export interface JazzCoreBackendMessage {
+  event?: JazzCoreBackendSubEvent
+  reply?: JazzCoreBackendResult
 }
 
 /** Reply returned by every [`JazzCoreBackendBridge`] operation. */

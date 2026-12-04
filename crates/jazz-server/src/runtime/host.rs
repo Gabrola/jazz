@@ -53,7 +53,7 @@ pub(super) enum Job {
         BackendBridgeId,
         jazz::catalogue::BundleId,
         jazz::tools::public_schema::SchemaHash,
-        tokio_mpsc::UnboundedSender<BackendSubEvent>,
+        backend_bridge::BackendSubSink,
         JobReply<Arc<HashMap<String, String>>>,
     ),
     BackendOp(BackendBridgeId, BackendOp, backend_bridge::BackendOpReply),
@@ -1891,12 +1891,44 @@ impl ServerRuntimeHandle {
         let id = BackendBridgeId(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (events_tx, events_rx) = tokio_mpsc::unbounded_channel();
         let table_identities = self
-            .request(|reply| Job::OpenBackendBridge(id, bundle, schema_hash, events_tx, reply))
+            .request(|reply| {
+                Job::OpenBackendBridge(
+                    id,
+                    bundle,
+                    schema_hash,
+                    backend_bridge::BackendSubSink::Channel(events_tx),
+                    reply,
+                )
+            })
             .await?;
         Ok((
             BackendBridgeHandle::new(id, self.clone(), table_identities),
             events_rx,
         ))
+    }
+
+    /// Open a direct in-process backend bridge whose subscription events are
+    /// invoked directly on the store thread through `sink` (returning `false`
+    /// once the receiver has closed), avoiding an intermediate Tokio channel.
+    pub async fn open_backend_bridge_with_sink(
+        &self,
+        bundle: jazz::catalogue::BundleId,
+        schema_hash: jazz::tools::public_schema::SchemaHash,
+        sink: Arc<dyn Fn(BackendSubEvent) -> bool + Send + Sync>,
+    ) -> Result<BackendBridgeHandle, String> {
+        let id = BackendBridgeId(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
+        let table_identities = self
+            .request(|reply| {
+                Job::OpenBackendBridge(
+                    id,
+                    bundle,
+                    schema_hash,
+                    backend_bridge::BackendSubSink::Callback(sink),
+                    reply,
+                )
+            })
+            .await?;
+        Ok(BackendBridgeHandle::new(id, self.clone(), table_identities))
     }
 
     /// Count `bytes` against `session`'s egress budget as if they were

@@ -5,12 +5,7 @@ import {
   type InProcessTransport,
 } from "../runtime/in-process-transport.js";
 
-import type {
-  JazzCoreBackendBridge,
-  JazzCoreBackendResult,
-  JazzCoreBackendSubEvent,
-  JazzCoreSocketEvent,
-} from "jazz-napi";
+import type { JazzCoreBackendBridge, JazzCoreBackendMessage, JazzCoreSocketEvent } from "jazz-napi";
 
 export interface CoreReply {
   status: number;
@@ -149,8 +144,7 @@ export interface JazzCore {
   /** @internal Direct in-process backend bridge on embedded `sqlite()` / `memory()` cores. */
   openBackendBridge?(
     bundle: string,
-    onEvent: (error: Error | null, event: JazzCoreBackendSubEvent) => void,
-    onReply: (error: Error | null, reply: JazzCoreBackendResult) => void,
+    onMessage: (error: Error | null, message: JazzCoreBackendMessage) => void,
   ): Promise<JazzCoreBackendBridge>;
   close(): Promise<void>;
 }

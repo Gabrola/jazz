@@ -65,11 +65,7 @@ import {
   type BackendSchemaInput,
 } from "./create-jazz-context.js";
 import { EmbeddedBackendRuntime } from "./embedded-backend-runtime.js";
-import type {
-  JazzCoreBackendBridge,
-  JazzCoreBackendResult,
-  JazzCoreBackendSubEvent,
-} from "jazz-napi";
+import type { JazzCoreBackendBridge, JazzCoreBackendMessage } from "jazz-napi";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
@@ -872,8 +868,7 @@ export interface OpenEmbeddedBackendSessionConfig {
   bundle: string;
   openBridge: (
     bundle: string,
-    onEvent: (error: Error | null, event: JazzCoreBackendSubEvent) => void,
-    onReply: (error: Error | null, reply: JazzCoreBackendResult) => void,
+    onMessage: (error: Error | null, message: JazzCoreBackendMessage) => void,
   ) => Promise<JazzCoreBackendBridge>;
 }
 
@@ -888,27 +883,20 @@ export async function openEmbeddedBackendSession(
   config: OpenEmbeddedBackendSessionConfig,
 ): Promise<{ client: JazzClient; close(): Promise<void> }> {
   let runtime: EmbeddedBackendRuntime | undefined;
-  const bufferedEvents: JazzCoreBackendSubEvent[] = [];
-  const bufferedReplies: JazzCoreBackendResult[] = [];
-  const bridge = await config.openBridge(
-    config.bundle,
-    (error, event) => {
-      if (error) return;
-      if (runtime) {
-        runtime.handleSubscriptionEvent(event);
-      } else {
-        bufferedEvents.push(event);
+  const buffered: JazzCoreBackendMessage[] = [];
+  const bridge = await config.openBridge(config.bundle, (error, message) => {
+    if (error) return;
+    if (runtime) {
+      if (message.event) {
+        runtime.handleSubscriptionEvent(message.event);
       }
-    },
-    (error, reply) => {
-      if (error) return;
-      if (runtime) {
-        runtime.handleReply(reply);
-      } else {
-        bufferedReplies.push(reply);
+      if (message.reply) {
+        runtime.handleReply(message.reply);
       }
-    },
-  );
+    } else {
+      buffered.push(message);
+    }
+  });
 
   const nodeId = randomUUID();
   let context: JazzContext;
@@ -932,11 +920,13 @@ export async function openEmbeddedBackendSession(
             declaredEntries(resolveSchemaSource(config.app)),
           );
           runtime = created;
-          for (const reply of bufferedReplies.splice(0)) {
-            created.handleReply(reply);
-          }
-          for (const event of bufferedEvents.splice(0)) {
-            created.handleSubscriptionEvent(event);
+          for (const message of buffered.splice(0)) {
+            if (message.event) {
+              created.handleSubscriptionEvent(message.event);
+            }
+            if (message.reply) {
+              created.handleReply(message.reply);
+            }
           }
           return created;
         },
