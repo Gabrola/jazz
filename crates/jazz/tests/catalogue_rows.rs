@@ -572,3 +572,268 @@ fn a_non_finite_double_is_refused_when_written() {
     }
     assert_eq!(db.catalogue().unwrap(), before);
 }
+
+/// Reference oracle matching the pre-optimization `canonical_json` pipeline:
+/// `serde_json::to_value` -> recursive key sort -> `serde_json::to_string`.
+fn reference_canonical_json<T: serde::Serialize>(value: &T) -> String {
+    fn sorted(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let entries: BTreeMap<String, serde_json::Value> =
+                    map.into_iter().map(|(k, v)| (k, sorted(v))).collect();
+                serde_json::Value::Object(entries.into_iter().collect())
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sorted).collect())
+            }
+            other => other,
+        }
+    }
+    let json = sorted(serde_json::to_value(value).unwrap());
+    serde_json::to_string(&json).unwrap()
+}
+
+/// The single-pass `canonical_json` serializer defines the durable,
+/// content-addressed encoding of `_jazz_schemas`, `_jazz_lenses`,
+/// `_jazz_permissions`, and `_jazz_bundles`. It must match the reference
+/// `to_value -> sort -> to_string` output byte for byte across schemas,
+/// permissions, lenses, negative zero, `f32` widening, `#[serde(flatten)]`,
+/// enum variants, and nested maps, while refusing every non-finite float.
+///
+/// Calls `jazz::catalogue::canonical_json` directly (lower-level differential
+/// test) because byte-for-byte encoding parity across arbitrary serde shapes
+/// cannot be exhaustively observed through SQLite store opens alone.
+#[test]
+fn canonical_json_matches_reference_value_sorting_byte_for_byte() {
+    use jazz::catalogue::canonical_json;
+    use jazz::tools::public_schema::HistoryRetention;
+    use std::collections::HashMap;
+
+    // 1. Complex PublicSchema with unsorted JSON schema keys, defaults, negative zero,
+    //    escaped text, bytea, composite indexes, branch columns, and history.
+    let mut complex_schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("workspaces")
+                .column("name", ColumnType::Text)
+                .column_with_default(
+                    "escaped",
+                    ColumnType::Text,
+                    Value::Text("a\"b\\c\n\t\u{0001}🦀".into()),
+                )
+                .column_with_default("neg_zero", ColumnType::Double, Value::Double(-0.0))
+                .column_with_default("pos_zero", ColumnType::Double, Value::Double(0.0))
+                .column_with_default("ratio", ColumnType::Double, Value::Double(1.25))
+                .column_with_default("min_big", ColumnType::BigInt, Value::BigInt(i64::MIN))
+                .column_with_default("raw", ColumnType::Bytea, Value::Bytea(vec![0, 127, 255]))
+                .column(
+                    "meta",
+                    ColumnType::Json {
+                        schema: Some(serde_json::json!({
+                            "type": "object",
+                            "required": ["z", "a"],
+                            "properties": {
+                                "z": { "type": "string", "minLength": 1 },
+                                "a": { "type": "number", "minimum": 0 }
+                            }
+                        })),
+                    },
+                )
+                .composite_index(["name", "ratio"]),
+        )
+        .table(
+            TableSchemaBuilder::new("items")
+                .fk_column("workspace_id", "workspaces")
+                .column("owner_id", ColumnType::Uuid)
+                .column(
+                    "tags",
+                    ColumnType::Array {
+                        element: Box::new(ColumnType::Text),
+                    },
+                )
+                .column(
+                    "nested",
+                    ColumnType::Row {
+                        columns: Box::new(RowDescriptor::new(vec![
+                            ColumnDescriptor::new("z_col", ColumnType::Integer),
+                            ColumnDescriptor::new("a_col", ColumnType::Boolean),
+                        ])),
+                    },
+                )
+                .column(
+                    "status",
+                    ColumnType::Enum {
+                        variants: vec!["open".into(), "closed".into()],
+                    },
+                ),
+        )
+        .build();
+    let workspaces = complex_schema
+        .get_mut(&TableName::from("workspaces"))
+        .unwrap();
+    workspaces.history = HistoryRetention::Latest;
+    workspaces.columns.columns.push(
+        ColumnDescriptor::new("notes", ColumnType::Text)
+            .merge_strategy(ColumnMergeStrategy::Markdown),
+    );
+
+    assert_eq!(
+        canonical_json(&complex_schema).unwrap(),
+        reference_canonical_json(&complex_schema)
+    );
+
+    // 2. Complex Permissions with all PolicyExpr variants.
+    let permissions: Permissions = BTreeMap::from([
+        (
+            TableName::from("workspaces"),
+            subject_policies()
+                .with_update(
+                    Some(PolicyExpr::And(vec![
+                        PolicyExpr::SessionCmp {
+                            path: vec!["claims".into(), "role".into()],
+                            op: CmpOp::Eq,
+                            value: Value::Text("admin".into()),
+                        },
+                        PolicyExpr::SessionInList {
+                            path: vec!["claims".into(), "tier".into()],
+                            values: vec![
+                                Value::Text("pro".into()),
+                                Value::Text("enterprise".into()),
+                            ],
+                        },
+                        PolicyExpr::Not(Box::new(PolicyExpr::IsNull {
+                            column: "name".into(),
+                        })),
+                    ])),
+                    PolicyExpr::True,
+                )
+                .with_delete(PolicyExpr::False),
+        ),
+        (
+            TableName::from("items"),
+            TablePolicies::new()
+                .with_select(PolicyExpr::Or(vec![
+                    PolicyExpr::Cmp {
+                        column: "owner_id".into(),
+                        op: CmpOp::Eq,
+                        value: PolicyValue::SessionRef(vec!["user".into()]),
+                    },
+                    PolicyExpr::Inherits {
+                        operation: Operation::Select,
+                        via_column: "workspace_id".into(),
+                        max_depth: None,
+                    },
+                    PolicyExpr::Exists {
+                        table: "workspaces".into(),
+                        condition: Box::new(PolicyExpr::Cmp {
+                            column: "id".into(),
+                            op: CmpOp::Eq,
+                            value: PolicyValue::TableIdentity {
+                                table: "workspaces".into(),
+                            },
+                        }),
+                    },
+                ]))
+                .with_insert(PolicyExpr::InsertedByThisTransaction)
+                .with_delete(PolicyExpr::InheritsFrom {
+                    operation: Operation::Delete,
+                    table_column: "workspace_id".into(),
+                    id_column: "owner_id".into(),
+                    tables: vec!["workspaces".into()],
+                    branch_column: None,
+                }),
+        ),
+    ]);
+    assert_eq!(
+        canonical_json(&permissions).unwrap(),
+        reference_canonical_json(&permissions)
+    );
+
+    // 3. LensTransform with multiple ops.
+    let lens_transform = LensTransform::with_ops(vec![
+        LensOp::RenameColumn {
+            table: "workspaces".into(),
+            old_name: "name".into(),
+            new_name: "title".into(),
+        },
+        LensOp::AddColumn {
+            table: "items".into(),
+            column: "weight".into(),
+            column_type: ColumnType::Double,
+            default: Value::Double(-0.0),
+        },
+    ]);
+    assert_eq!(
+        canonical_json(&lens_transform).unwrap(),
+        reference_canonical_json(&lens_transform)
+    );
+
+    // 4. Custom serde shapes: #[serde(flatten)], f32 widening, enum variants,
+    //    nested maps with unsorted keys, integer/char keys.
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    enum VariantSample {
+        Unit,
+        Newtype(f32),
+        Tuple(i32, bool),
+        Struct { z: String, a: f32 },
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct FlattenedInner {
+        z_flat: i64,
+        a_flat: f32,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct CustomSample {
+        #[serde(flatten)]
+        flat: FlattenedInner,
+        b_field: Vec<VariantSample>,
+        int_map: HashMap<i32, String>,
+        char_map: BTreeMap<char, f32>,
+        nested: HashMap<String, HashMap<String, i32>>,
+    }
+
+    let sample = CustomSample {
+        flat: FlattenedInner {
+            z_flat: -42,
+            a_flat: 0.1_f32,
+        },
+        b_field: vec![
+            VariantSample::Unit,
+            VariantSample::Newtype(-0.0_f32),
+            VariantSample::Tuple(7, true),
+            VariantSample::Struct {
+                z: "last".into(),
+                a: 0.3_f32,
+            },
+        ],
+        int_map: HashMap::from([(10, "ten".into()), (2, "two".into()), (-1, "neg".into())]),
+        char_map: BTreeMap::from([('z', 1.5_f32), ('a', -2.25_f32)]),
+        nested: HashMap::from([
+            (
+                "outer_z".into(),
+                HashMap::from([("k2".into(), 2), ("k1".into(), 1)]),
+            ),
+            (
+                "outer_a".into(),
+                HashMap::from([("m".into(), 3), ("a".into(), 4)]),
+            ),
+        ]),
+    };
+    assert_eq!(
+        canonical_json(&sample).unwrap(),
+        reference_canonical_json(&sample)
+    );
+
+    // 5. Non-finite f64 and f32 values are refused with ErrorCode::Schema.
+    for bad_f64 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = canonical_json(&Value::Double(bad_f64)).unwrap_err();
+        assert_eq!(err.code, jazz::db::ErrorCode::Schema);
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+    for bad_f32 in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = canonical_json(&VariantSample::Newtype(bad_f32)).unwrap_err();
+        assert_eq!(err.code, jazz::db::ErrorCode::Schema);
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+}

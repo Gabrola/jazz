@@ -690,7 +690,7 @@ impl Query {
 
     /// Validate and canonicalize this query against a Jazz schema.
     pub fn validate(&self, schema: &JazzSchema) -> Result<ValidatedQuery, QueryError> {
-        self.validate_runtime(schema.runtime())
+        self.validate_with_schema_version(schema.runtime(), schema.version_id())
     }
 
     #[doc(hidden)]
@@ -708,5 +708,10 @@ impl Query {
         schema_version: SchemaVersionId,
     ) -> Result<ValidatedQuery, QueryError> {
         validate_query_with_schema_version(self, schema, schema_version)
+    }
+
+    /// Run all query validation checks without canonicalizing or hashing a `ShapeId`.
+    pub(crate) fn validate_structure(&self, schema: &RuntimeSchema) -> Result<(), QueryError> {
+        validate_query_structure(self, schema)
     }
 }

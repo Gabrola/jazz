@@ -231,6 +231,8 @@ mod required_relation_policies;
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_compilation_cache.rs"]
+mod schema_compilation_cache;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
 #[path = "../serializable_relay.rs"]

@@ -9,9 +9,13 @@
 //! Compiled validators are cached per schema on the current thread, so a
 //! column's schema is compiled once rather than on every write.
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::rc::Rc;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Why a declared schema or a value was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,15 +63,46 @@ enum Compiled {
     Host(Box<dyn HostCompiledJsonSchema>),
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type CompiledRef = Arc<Compiled>;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type CompiledRef = Rc<Compiled>;
+
 /// Bound on cached validators; schemas are per column, so this is only hit by
 /// processes that admit very many schemas, and they then recompile.
 const MAX_COMPILED: usize = 256;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static COMPILED: OnceLock<Mutex<HashMap<String, Arc<Compiled>>>> = OnceLock::new();
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 thread_local! {
     static COMPILED: RefCell<HashMap<String, Rc<Compiled>>> = RefCell::new(HashMap::new());
 }
 
-fn compiled(schema: &serde_json::Value) -> Result<Rc<Compiled>, JsonSchemaError> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn compiled(schema: &serde_json::Value) -> Result<CompiledRef, JsonSchemaError> {
+    let key = schema.to_string();
+    let cache = COMPILED.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(compiled) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(compiled);
+    }
+    let compiled = Arc::new(compile(schema, &key)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_COMPILED {
+        guard.clear();
+    }
+    guard.insert(key, compiled.clone());
+    Ok(compiled)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn compiled(schema: &serde_json::Value) -> Result<CompiledRef, JsonSchemaError> {
     let key = schema.to_string();
     if let Some(compiled) = COMPILED.with(|compiled| compiled.borrow().get(&key).cloned()) {
         return Ok(compiled);
@@ -239,7 +274,7 @@ pub fn validate(
 /// A declared schema compiled once, for a holder that checks many values
 /// against it without looking its schema up again.
 #[derive(Clone)]
-pub struct CompiledSchema(Rc<Compiled>);
+pub struct CompiledSchema(CompiledRef);
 
 impl std::fmt::Debug for CompiledSchema {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
