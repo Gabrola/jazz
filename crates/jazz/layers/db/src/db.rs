@@ -38,7 +38,7 @@ use crate::tools::{CmpOp, PolicyExpr};
 mod fanout;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use crate::compile::set_hoist_pinned_policies;
+pub use crate::compile::{set_hoist_pinned_policies, set_lift_fk_exists};
 pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
