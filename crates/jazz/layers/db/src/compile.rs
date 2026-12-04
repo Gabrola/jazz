@@ -2842,10 +2842,8 @@ impl<'a> Ctx<'a> {
                     && pinnable(target, inner_col)
                 {
                     let outer_sql = column_sql(table, alias, outer_col)?;
-                    let already_pinned = self
-                        .pins
-                        .iter()
-                        .any(|(pinned, _, _)| pinned == &outer_sql);
+                    let already_pinned =
+                        self.pins.iter().any(|(pinned, _, _)| pinned == &outer_sql);
                     if !already_pinned {
                         let outer_nullable = outer_col != "id"
                             && matches!(table.column_type(outer_col), Some(ValueType::Nullable(_)));
