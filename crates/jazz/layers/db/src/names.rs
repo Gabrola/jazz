@@ -8,7 +8,6 @@
 //! (`_jazz_names`), so a reopened store and its old-version views find the
 //! same columns again.
 
-use crate::storage::OptionalExtension;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -597,10 +596,43 @@ impl Names {
             .collect()
     }
 
-    /// Refuse collisions before minting metadata or issuing application DDL.
-    async fn check_schema_objects<Driver: SqlConnection + Send>(
-        &self,
+    /// Snapshot every SQLite object in `sqlite_master` keyed by ASCII
+    /// lowercase name (matching SQLite's `COLLATE NOCASE`) so collision checks
+    /// scan `sqlite_master` once instead of per table and per index.
+    pub(crate) async fn load_sqlite_objects<Driver: SqlConnection + Send>(
         conn: &crate::storage::Storage<Driver>,
+    ) -> Result<HashMap<String, Vec<(String, String, String)>>, Error> {
+        let mut objects: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+        let mut statement = conn
+            .prepare(
+                "SELECT name, type, tbl_name FROM sqlite_master WHERE name IS NOT NULL",
+                false,
+            )
+            .map_err(storage)?;
+        let mut rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .await
+            .map_err(storage)?;
+        while let Some(row) = rows.next().await {
+            let (name, kind, owner) = row.map_err(storage)?;
+            objects
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push((name, kind, owner));
+        }
+        Ok(objects)
+    }
+
+    /// Refuse collisions against a pre-loaded `sqlite_master` snapshot.
+    pub(crate) fn check_schema_objects_in(
+        &self,
+        objects: &HashMap<String, Vec<(String, String, String)>>,
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
@@ -610,20 +642,13 @@ impl Names {
             .filter(|table| !owned.contains(&table.stored))
         {
             for name in [
-                &table.stored,
-                &format!("{}__h", table.stored),
-                &format!("{}__by_clock", table.stored),
+                table.stored.clone(),
+                format!("{}__h", table.stored),
+                format!("{}__by_clock", table.stored),
             ] {
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some(existing) = existing {
+                if let Some(entries) = objects.get(&name.to_ascii_lowercase())
+                    && let Some((existing, _, _)) = entries.first()
+                {
                     return Err(schema_error(format!(
                         "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
                         table.stored
@@ -636,18 +661,12 @@ impl Names {
         for table in schema.tables.values() {
             for index in &table.indexes {
                 let name = table.index_name(index);
-                let existing: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT name, type, tbl_name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some((existing, kind, owner)) = existing
-                    && !(owned.contains(&table.stored)
-                        && kind == "index"
-                        && owner.eq_ignore_ascii_case(&table.stored))
+                if let Some(entries) = objects.get(&name.to_ascii_lowercase())
+                    && let Some((existing, _, _)) = entries.iter().find(|(_, kind, owner)| {
+                        !(owned.contains(&table.stored)
+                            && kind == "index"
+                            && owner.eq_ignore_ascii_case(&table.stored))
+                    })
                 {
                     return Err(schema_error(format!(
                         "Cannot create Jazz index {name}: SQLite object {existing} already exists outside its catalogue-owned table",
@@ -656,6 +675,16 @@ impl Names {
             }
         }
         Ok(())
+    }
+
+    /// Refuse collisions before minting metadata or issuing application DDL.
+    async fn check_schema_objects<Driver: SqlConnection + Send>(
+        &self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+    ) -> Result<(), Error> {
+        let objects = Self::load_sqlite_objects(conn).await?;
+        self.check_schema_objects_in(&objects, schema)
     }
 
     /// The most recently admitted version's names.
@@ -843,23 +872,75 @@ impl Names {
         schema: &Schema,
     ) -> Result<(), Error> {
         self.check_schema_objects(conn, schema).await?;
-        // One transaction for the whole schema: each column's `intern` is a
-        // scope, and outside a transaction every one would commit (and sync
-        // the file) alone. A schema with many enum columns then paid one
-        // durable commit per column when its store opened.
-        conn.scope("jazz_tags_mint", async |conn| {
-            for table in schema.tables.values() {
-                for column in &table.columns {
-                    if let Some(variants) = &column.variants {
-                        let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
-                        self.intern(conn, &table.stored, &column.stored, &variants)
-                            .await?;
+        self.mint_tags_only(conn, schema).await
+    }
+
+    /// [`Self::mint`] when the caller has already verified `schema` against
+    /// `sqlite_master` (`check_schema_objects_in`). Runs `ENUM_DDL` and
+    /// prepares the `INSERT` once for the entire schema instead of opening a
+    /// nested savepoint per enum column.
+    pub(crate) async fn mint_tags_only<Driver: SqlConnection + Send>(
+        &self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+    ) -> Result<(), Error> {
+        let mut pending = Vec::new();
+        for table in schema.tables.values() {
+            for column in &table.columns {
+                let Some(variants) = &column.variants else {
+                    continue;
+                };
+                let tags = self.tags.column(&table.stored, &column.stored);
+                let new: Vec<(i64, &str)> = {
+                    let tags = tags.borrow();
+                    let mut next = tags.next();
+                    let mut new: Vec<(i64, &str)> = Vec::new();
+                    for name in variants.iter() {
+                        let name = name.as_str();
+                        if tags.tag(name).is_none() && !new.iter().any(|(_, n)| *n == name) {
+                            new.push((next, name));
+                            next += 1;
+                        }
                     }
+                    new
+                };
+                if !new.is_empty() {
+                    pending.push((table.stored.as_str(), column.stored.as_str(), tags, new));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // One transaction, one `ENUM_DDL`, and one prepared statement for the
+        // whole schema.
+        conn.scope("jazz_tags_mint", async |conn| {
+            conn.execute_batch(ENUM_DDL).await.map_err(storage)?;
+            let mut insert = conn
+                .prepare(
+                    "INSERT INTO _jazz_enum_tags (tbl, col, tag, name) VALUES (?1, ?2, ?3, ?4)",
+                    true,
+                )
+                .map_err(storage)?;
+            for (table, column, _, new) in &pending {
+                for (tag, name) in new {
+                    insert
+                        .execute(crate::storage::params![*table, *column, tag, *name])
+                        .await
+                        .map_err(storage)?;
                 }
             }
             Ok(())
         })
-        .await
+        .await?;
+        for (_, _, tags, new) in pending {
+            crate::values::tags_changing(conn, &tags);
+            let mut tags = tags.borrow_mut();
+            for (tag, name) in new {
+                tags.insert(name.to_owned(), tag);
+            }
+        }
+        Ok(())
     }
 
     /// Give each of `names` that stored column `column` of stored table

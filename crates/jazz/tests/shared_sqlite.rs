@@ -732,3 +732,198 @@ fn first_deployment_rolls_back_initialization_and_can_retry() {
         ["alice"]
     );
 }
+
+/// Alice initializes a fresh store with a three-version schema lineage in a
+/// single `open_file_with_catalogue` call (adding enum columns with defaults,
+/// large-capable text columns, secondary indexes, and a new table across v1 ->
+/// v2 -> v3). Writes from v1 read v2/v3 defaults through a v3 pinned view,
+/// large values written to columns introduced in v2 survive reopen, and
+/// reopening resumes `commit_seq.v1` without scanning.
+///
+/// ```text
+/// fresh file ──open_file_with_catalogue(v1, [v2, v3])──► single-pass DDL
+///                 │
+///                 ├── v1 write ──► v3 pinned view reads v2/v3 defaults
+///                 ├── v3 large-value write to v2 column ──► reopen reads back
+///                 └── invalid v2 (missing default) ──✗── rolls back file
+/// ```
+#[test]
+fn first_deployment_batches_multi_version_schema_with_defaults_enums_and_reopen() {
+    let v1_pub = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .build();
+    let v2_pub = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .column_with_default(
+                    "status",
+                    ColumnType::Enum {
+                        variants: vec!["draft".into(), "live".into()],
+                    },
+                    jazz::tools::Value::Text("draft".into()),
+                )
+                .column_with_default(
+                    "summary",
+                    ColumnType::Text,
+                    jazz::tools::Value::Text("none".into()),
+                )
+                .index_only(["status"])
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("comments")
+                .column("body", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .build();
+    let v3_pub = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .column_with_default(
+                    "status",
+                    ColumnType::Enum {
+                        variants: vec!["draft".into(), "live".into()],
+                    },
+                    jazz::tools::Value::Text("draft".into()),
+                )
+                .column_with_default(
+                    "summary",
+                    ColumnType::Text,
+                    jazz::tools::Value::Text("none".into()),
+                )
+                .column_with_default(
+                    "priority",
+                    ColumnType::BigInt,
+                    jazz::tools::Value::BigInt(7),
+                )
+                .index_only(["status"])
+                .index_only(["priority"])
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("comments")
+                .column("body", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .build();
+
+    let v1 = compile_schema(&v1_pub);
+    let v2 = compile_schema(&v2_pub);
+    let v3 = compile_schema(&v3_pub);
+    let v3_version = v3.version_id();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batched.sqlite");
+    let db = block_on(Db::open_file_with_catalogue(
+        config(v1.clone()),
+        block_on(jazz::host::StoreFile::open(&path, FileOptions::default())).unwrap(),
+        jazz::catalogue::CatalogueChange {
+            put: jazz::catalogue::CataloguePut {
+                schemas: vec![(v1_pub, 1), (v2_pub, 2), (v3_pub, 3)],
+                ..Default::default()
+            },
+            admit: vec![(v2, vec![]), (v3, vec![])],
+        },
+    ))
+    .unwrap();
+
+    // Write under genesis (v1): v2/v3 columns must read their DDL defaults via v3.
+    insert(&db, "notes", "from-v1");
+    let v3_view = block_on(db.pinned_view(v3_version, None))
+        .unwrap()
+        .expect("v3 admitted");
+    let q_notes = v3_view.prepare_query(&Query::from("notes")).unwrap();
+    let rows = block_on(v3_view.all(&q_notes, ReadOpts::default())).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cell("body"), Some(Value::String("from-v1".into())));
+    assert_eq!(rows[0].cell("status"), Some(Value::String("draft".into())));
+    assert_eq!(rows[0].cell("summary"), Some(Value::String("none".into())));
+    assert_eq!(rows[0].cell("priority"), Some(Value::I64(7)));
+
+    // Write a large value (>100 KiB) into a text column introduced in v2 and a
+    // row into the table introduced in v2.
+    let big_summary = "x".repeat(120 * 1024);
+    block_on(v3_view.insert(
+        "notes",
+        BTreeMap::from([
+            ("body".into(), Value::String("from-v3".into())),
+            ("status".into(), Value::String("live".into())),
+            ("summary".into(), Value::String(big_summary.clone())),
+            ("priority".into(), Value::I64(42)),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+    insert(&v3_view, "comments", "bob-comment");
+    drop(v3_view);
+    drop(db);
+
+    // Reopen and verify all rows, large value, indexes, and zero commit-seq scans.
+    let reopened = open(&path, v1);
+    assert_eq!(
+        reopened.seq_scans_for_test(),
+        Vec::<String>::new(),
+        "batched admission covers commit_seq.v1 so reopen does not scan"
+    );
+    let reopened_v3 = block_on(reopened.pinned_view(v3_version, None))
+        .unwrap()
+        .expect("v3 stays admitted after reopen");
+    let q_notes = reopened_v3.prepare_query(&Query::from("notes")).unwrap();
+    let rows = block_on(reopened_v3.all(&q_notes, ReadOpts::default())).unwrap();
+    assert_eq!(rows.len(), 2);
+    let v3_row = rows
+        .iter()
+        .find(|row| row.cell("body") == Some(Value::String("from-v3".into())))
+        .expect("v3 row survives reopen");
+    assert_eq!(v3_row.cell("status"), Some(Value::String("live".into())));
+    assert_eq!(v3_row.cell("summary"), Some(Value::String(big_summary)));
+    assert_eq!(v3_row.cell("priority"), Some(Value::I64(42)));
+    assert_eq!(bodies(&reopened_v3, "comments"), ["bob-comment"]);
+
+    // Verify invalid later version (required column without default) still fails
+    // and rolls back cleanly leaving the database untouched.
+    let bad_path = dir.path().join("bad-batched.sqlite");
+    let bad_v2 = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .column("required_extra", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    let err = block_on(Db::open_file_with_catalogue(
+        config(schema(&["notes"])),
+        block_on(jazz::host::StoreFile::open(
+            &bad_path,
+            FileOptions::default(),
+        ))
+        .unwrap(),
+        jazz::catalogue::CatalogueChange {
+            admit: vec![(bad_v2, vec![])],
+            ..Default::default()
+        },
+    ))
+    .err()
+    .expect("adding required column without default must fail");
+    assert!(
+        err.message
+            .contains("adding required column notes.required_extra without a default"),
+        "{err}"
+    );
+    let raw = rusqlite::Connection::open(&bad_path).unwrap();
+    let objects: i64 = raw
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        objects, 0,
+        "rolled-back batched open must leave no tables behind"
+    );
+}

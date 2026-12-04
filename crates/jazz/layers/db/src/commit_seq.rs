@@ -146,6 +146,71 @@ pub(crate) enum Cover {
     Write,
 }
 
+/// [`recover`] for a freshly initialized store whose application tables were
+/// just created inside the current transaction and therefore hold zero rows.
+/// Still validates `_jazz_meta`, scans `_jazz_transactions` (in case a host
+/// pre-populated it), and checks `sqlite_master` for foreign triggers under
+/// `commit_seq.v1`'s names.
+pub(crate) async fn recover_fresh<'a, Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tables: impl IntoIterator<Item = &'a String>,
+    cover: Cover,
+) -> Result<Recovered, Error> {
+    let tables: Vec<&'a String> = tables.into_iter().collect();
+    let row = read(conn).await?;
+    if row.is_some() {
+        return recover(conn, tables, cover).await;
+    }
+    let existing = existing(conn).await?;
+    let mut seq = 0u64;
+    let mut scanned = Vec::new();
+    let mut ddl = String::new();
+    for target in targets(tables) {
+        let expected = trigger_sql(&target.table, target.column);
+        let mut missing = Vec::new();
+        for (name, sql) in expected {
+            match existing.get(&name) {
+                Some((on, stored)) if *on == target.table && *stored == sql => {}
+                Some((on, stored)) => return Err(foreign_trigger(&name, on, stored)),
+                None => missing.push(sql),
+            }
+        }
+        if target.table == TRANSACTIONS {
+            let max: Option<i64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT MAX({column}) FROM {table} WHERE {column} >= 0 AND {column} < ?1",
+                        column = target.column,
+                        table = quote(&target.table),
+                    ),
+                    [band_start(PENDING)],
+                    |r| r.get(0),
+                )
+                .await
+                .map_err(storage)?;
+            seq = seq.max(max.unwrap_or(0) as u64);
+        }
+        for sql in missing {
+            ddl.push_str(&sql);
+            ddl.push_str(";\n");
+        }
+        scanned.push(target.table);
+    }
+    if cover == Cover::Read {
+        return Ok(Recovered { seq, scanned });
+    }
+    if !ddl.is_empty() {
+        conn.execute_batch(&ddl).await.map_err(storage)?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO _jazz_meta (k, v) VALUES (?1, ?2)",
+        crate::storage::params![SEQ_META, seq as i64],
+    )
+    .await
+    .map_err(storage)?;
+    Ok(Recovered { seq, scanned })
+}
+
 /// The seq this store resumes after: its row, raised by scans of only the
 /// tables the row does not cover yet (all of them without the row).
 pub(crate) async fn recover<'a, Driver: SqlConnection + Send>(

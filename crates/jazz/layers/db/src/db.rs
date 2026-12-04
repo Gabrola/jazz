@@ -1997,8 +1997,40 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let conn = Rc::new(file.conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
-            db.apply_catalogue_checked(change, kept, check).await?;
+            let versions_changed = !change.admit.is_empty();
+            let (db, remaining_change) = Self::open_initialized_with_change(
+                config,
+                conn.clone(),
+                chunk_reader,
+                reopenable,
+                Some(change),
+            )
+            .await?;
+            match remaining_change {
+                Some(change) => {
+                    db.apply_catalogue_checked(change, kept, check).await?;
+                }
+                None => {
+                    check(&db.under_operation()).await?;
+                    for (table, key, value) in kept {
+                        if let Some(existing) =
+                            crate::host::put_if_absent(&conn, *table, key, value).await?
+                            && existing != *value
+                        {
+                            return Err(Error::new(
+                                ErrorCode::Schema,
+                                "this change keeps a value that conflicts with the one kept before",
+                            ));
+                        }
+                    }
+                    let inner = db.inner.without_overlay();
+                    inner.creator_stale.set(true);
+                    inner.creator_armed.set(true);
+                    if versions_changed {
+                        inner.publish_schema();
+                    }
+                }
+            }
             Ok(db)
         })
         .await
@@ -2030,11 +2062,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     async fn open_initialized(
-        mut config: DbConfig,
+        config: DbConfig,
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
     ) -> Result<Self, Error> {
+        Ok(
+            Self::open_initialized_with_change(config, conn, chunk_reader, reopenable, None)
+                .await?
+                .0,
+        )
+    }
+
+    async fn open_initialized_with_change(
+        mut config: DbConfig,
+        conn: Rc<crate::storage::Storage<Driver>>,
+        chunk_reader: Option<Storage<Driver>>,
+        reopenable: bool,
+        initial_change: Option<crate::catalogue::CatalogueChange>,
+    ) -> Result<(Self, Option<crate::catalogue::CatalogueChange>), Error> {
         #[cfg(feature = "e2ee-client")]
         if let Some(hooks) = &config.e2ee {
             crate::e2ee::refuse_stored_defaults(&config.schema, hooks.declarations())?;
@@ -2052,10 +2098,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, chunk_reader, reopenable).await;
+            return Self::open_named(
+                config,
+                conn,
+                chunk_reader,
+                reopenable,
+                names,
+                initial_change,
+            )
+            .await;
         };
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, chunk_reader, reopenable).await?;
+        let (db, _) = Self::open_named(config, conn, chunk_reader, reopenable, names, None).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
@@ -2102,7 +2156,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .replace(inner.client().map(|client| client.pending.clone()));
             db.inner.publish_schema();
         }
-        Ok(db)
+        Ok((db, initial_change))
     }
 
     /// Admit `schema` along the app's lenses when this store lacks it and
@@ -2139,10 +2193,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
-    ) -> Result<Self, Error> {
-        // A version this file admitted keeps its names; another one is
-        // named against the most recently admitted.
-        let mut names = crate::names::Names::load(&conn).await?;
+        mut names: crate::names::Names,
+        mut initial_change: Option<crate::catalogue::CatalogueChange>,
+    ) -> Result<(Self, Option<crate::catalogue::CatalogueChange>), Error> {
         // The newest version (one new to this file, or the one it admitted
         // last) is current from now on; an older one (a server reopening
         // under its genesis schema, or an older client) leaves the tags as
@@ -2171,8 +2224,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
         }
-        // Variants are tagged before any DDL: an enum default is its tag.
-        names.mint(&conn, &schema).await?;
+        let owned_tables = names.stored_tables();
+        let fresh = owned_tables.is_empty();
+        let batched_fresh = fresh && admitted.is_empty() && initial_change.is_some();
+        let existing_objects = if batched_fresh {
+            let objects = crate::names::Names::load_sqlite_objects(&conn).await?;
+            names.check_schema_objects_in(&objects, &schema)?;
+            names.mint_tags_only(&conn, &schema).await?;
+            Some(objects)
+        } else {
+            // Variants are tagged before any DDL: an enum default is its tag.
+            names.mint(&conn, &schema).await?;
+            None
+        };
         let chunks = crate::large::Chunks::new(
             chunk_reader.map(|c| {
                 Arc::new(futures::lock::Mutex::new(c)) as Arc<dyn crate::large::ChunkReader>
@@ -2200,11 +2264,141 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             crate::values::note_rollback(rollback_key);
         }))
         .map_err(storage)?;
-        let owned_tables = names.stored_tables();
-        let fresh = owned_tables.is_empty();
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
-        let physical = if fresh {
+        let mut covered_in_batch = false;
+        let physical = if let (Some(objects), Some(change)) =
+            (existing_objects, initial_change.take())
+        {
+            // Fresh-store deployment: plan the union of genesis + all admitted
+            // catalogue versions in memory and emit a single `CREATE TABLE`
+            // pass instead of running `ALTER TABLE ADD COLUMN` (which forces
+            // SQLite to re-parse the full schema on every column).
+            let mut physical = Schema {
+                tables: BTreeMap::new(),
+                jazz: config.schema.clone(),
+                version: config.schema.version_id(),
+                policies_from: None,
+                bundle: None,
+                stored_names: false,
+            };
+            let mut added_defaults: HashMap<(String, String), String> = HashMap::new();
+            physical.union_plan(&schema, &mut added_defaults)?;
+            crate::catalogue::put(&conn, &change.put).await?;
+            names.admit(&conn, &schema).await?;
+            admitted.push((version, config.schema.clone()));
+            let mut admitted_col_types: HashMap<(String, String), ValueType> = HashMap::new();
+            for table in schema.tables.values() {
+                for column in &table.columns {
+                    admitted_col_types.insert(
+                        (table.stored.clone(), column.stored.clone()),
+                        column.ty.clone(),
+                    );
+                }
+            }
+            let base_names = schema.names();
+            let genesis_hash = (!config.schema.public_schema().is_empty())
+                .then(|| crate::catalogue::structural_hash(config.schema.public_schema()));
+            for (admit_schema, lenses) in change.admit {
+                let admit_version = admit_schema.version_id();
+                if lenses.is_empty()
+                    && names.get(&admit_version).is_some()
+                    && version == admit_version
+                    && !admit_schema.public_schema().is_empty()
+                    && genesis_hash
+                        == Some(crate::catalogue::structural_hash(
+                            admit_schema.public_schema(),
+                        ))
+                {
+                    continue;
+                }
+                let mut defaults = BTreeMap::new();
+                let mut copies = BTreeMap::new();
+                for lens in lenses.iter().filter(|lens| lens.target == admit_version) {
+                    let effects = LensEffects::of(lens)?;
+                    defaults.extend(effects.defaults);
+                    copies.extend(effects.copies);
+                }
+                let mut target = names.resolve(&admit_schema, &lenses, Some(&base_names))?;
+                let cells =
+                    compute_lens_cells(&names, &physical, &schema, &admitted, &target, &lenses)?;
+                // Before a lens's defaults fill in: a branch column's default
+                // is the schema's own, so a replica that never saw the lens
+                // keys rows the same way.
+                names.check_branches(&target)?;
+                names.check_types(&target)?;
+                for table in target.tables.values_mut() {
+                    let stored = physical.tables.get(&table.stored);
+                    for column in &mut table.columns {
+                        if let Some(earlier_ty) =
+                            admitted_col_types.get(&(table.stored.clone(), column.stored.clone()))
+                            && *earlier_ty != column.ty
+                        {
+                            return Err(unsupported(format!(
+                                "changing the type of {}.{}",
+                                table.name, column.name
+                            )));
+                        }
+                        if stored.is_some_and(|stored| stored.column(&column.stored).is_some()) {
+                            continue;
+                        }
+                        if let Some(default) =
+                            defaults.get(&(table.name.clone(), column.name.clone()))
+                        {
+                            if table.branch_by.contains(&column.name)
+                                && column.default.as_ref() != Some(default)
+                            {
+                                return Err(unsupported(format!(
+                                    "a lens default for branch column {}.{} other than its declared default",
+                                    table.name, column.name
+                                )));
+                            }
+                            column.default = Some(default.clone());
+                        }
+                        let copy = copies.contains_key(&(table.name.clone(), column.name.clone()));
+                        if stored.is_some()
+                            && column.default.is_none()
+                            && !column.nullable()
+                            && !copy
+                        {
+                            return Err(unsupported(format!(
+                                "adding required column {}.{} without a default",
+                                table.name, column.name
+                            )));
+                        }
+                    }
+                }
+                names.check_schema_objects_in(&objects, &target)?;
+                for cell in &cells {
+                    if let crate::names::LensCellRule::Copy(source) = &cell.rule {
+                        names
+                            .copy_tags(&conn, &cell.table, source, &cell.column)
+                            .await?;
+                    }
+                }
+                names.mint_tags_only(&conn, &target).await?;
+                physical.union_plan(&target, &mut added_defaults)?;
+                names.admit(&conn, &target).await?;
+                names.record_lens_cells(&conn, cells).await?;
+                if !admitted.iter().any(|(id, _)| *id == admit_version) {
+                    admitted.push((admit_version, admit_schema));
+                }
+                for table in target.tables.values() {
+                    for column in &table.columns {
+                        admitted_col_types
+                            .entry((table.stored.clone(), column.stored.clone()))
+                            .or_insert_with(|| column.ty.clone());
+                    }
+                }
+                covered_in_batch = true;
+            }
+            let mut ddl = String::new();
+            for table in physical.tables.values() {
+                ddl.push_str(&table.ddl_with_defaults(Some(&added_defaults)));
+            }
+            execute_script(&conn, &ddl).await?;
+            physical
+        } else if fresh {
             execute_script(&conn, &schema.ddl()).await?;
             let mut physical = Schema {
                 tables: BTreeMap::new(),
@@ -2215,6 +2409,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 stored_names: false,
             };
             physical.union(&schema)?;
+            names.admit(&conn, &schema).await?;
             physical
         } else {
             // SQLite knows a stored column by name only. Every version the
@@ -2241,9 +2436,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !ddl.is_empty() {
                 execute_script(&conn, &ddl).await?;
             }
+            names.admit(&conn, &schema).await?;
             physical
         };
-        names.admit(&conn, &schema).await?;
         conn.execute_batch(sync::PENDING_DDL)
             .await
             .map_err(storage)?;
@@ -2259,17 +2454,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
         // row does not cover yet are scanned (`commit_seq`, jazz#6367).
-        let recovered = crate::commit_seq::recover(
-            &conn,
-            physical.tables.keys(),
-            crate::commit_seq::Cover::Read,
-        )
-        .await?;
+        let recovered = if fresh {
+            let cover = if covered_in_batch {
+                crate::commit_seq::Cover::Write
+            } else {
+                crate::commit_seq::Cover::Read
+            };
+            crate::commit_seq::recover_fresh(&conn, physical.tables.keys(), cover).await?
+        } else {
+            crate::commit_seq::recover(
+                &conn,
+                physical.tables.keys(),
+                crate::commit_seq::Cover::Read,
+            )
+            .await?
+        };
         let seq = recovered.seq;
-        let seq_uncovered = !recovered.scanned.is_empty();
-        let version = config.schema.version_id();
-        admitted.retain(|(id, _)| *id != version);
-        admitted.push((version, config.schema.clone()));
+        let seq_uncovered = !covered_in_batch && !recovered.scanned.is_empty();
+        if !batched_fresh {
+            admitted.retain(|(id, _)| *id != version);
+            admitted.push((version, config.schema.clone()));
+        }
         let owner = Rc::new(schema.clone());
         let fan = fanout::Fanout::default();
         let coalesced = fan.coalesced.clone();
@@ -2484,7 +2689,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.creator_armed.set(true);
             }
         }
-        Ok(db)
+        Ok((db, initial_change))
     }
 
     /// The newest commit seq this database has handed out; its transaction
@@ -5966,6 +6171,112 @@ fn check_branch_removal(current: &Table, next: &Table) -> Result<(), Error> {
     Ok(())
 }
 
+fn named_in(names: &crate::names::Names, schema: &JazzSchema) -> Schema {
+    match names.get(&schema.version_id()) {
+        Some(stored) => Schema::stored_as(schema, stored, names.tags()),
+        None => Schema::new(schema, names.tags()),
+    }
+}
+
+fn compute_lens_cells(
+    names: &crate::names::Names,
+    physical: &Schema,
+    owner: &Schema,
+    admitted: &[(crate::ids::SchemaVersionId, JazzSchema)],
+    target: &Schema,
+    lenses: &[MigrationLens],
+) -> Result<Vec<crate::names::LensCell>, Error> {
+    use crate::names::{LensCell, LensCellRule};
+    let version = target.jazz.version_id();
+    let owner_version = owner.jazz.version_id();
+    let mut cells = Vec::new();
+    for lens in lenses.iter().filter(|lens| lens.target == version) {
+        let source = if lens.source == owner_version {
+            owner.clone()
+        } else {
+            match admitted.iter().find(|(id, _)| *id == lens.source) {
+                Some((_, jazz)) => named_in(names, jazz),
+                None => continue,
+            }
+        };
+        for table_lens in &lens.table_lenses {
+            let (Some(from), Some(to)) = (
+                source.tables.get(&table_lens.source_table),
+                target.tables.get(&table_lens.target_table),
+            ) else {
+                continue;
+            };
+            for op in &table_lens.ops {
+                match op {
+                    LensOp::CopyColumn {
+                        from: column,
+                        to: copy,
+                    } => {
+                        let Some(source_column) = from.column(column) else {
+                            return Err(schema_error(format!(
+                                "lens copies `{}.{column}`, but the source has no `{column}`",
+                                from.name
+                            )));
+                        };
+                        if from.column(copy).is_some() {
+                            return Err(schema_error(format!(
+                                "lens copies `{}.{column}` into `{copy}`, which the source already has",
+                                from.name
+                            )));
+                        }
+                        let Some(copy_column) = to.column(copy) else {
+                            return Err(schema_error(format!(
+                                "lens copies `{}.{column}` into `{copy}`, which `{}` lacks",
+                                from.name, to.name
+                            )));
+                        };
+                        if copy_column.ty != source_column.ty {
+                            return Err(unsupported(format!(
+                                "copying {}.{column} into a column of another type",
+                                from.name
+                            )));
+                        }
+                        let stored = physical.tables.get(&to.stored);
+                        if stored.is_none_or(|stored| stored.column(&copy_column.stored).is_none())
+                        {
+                            cells.push(LensCell {
+                                table: to.stored.clone(),
+                                column: copy_column.stored.clone(),
+                                since: version,
+                                rule: LensCellRule::Copy(source_column.stored.clone()),
+                            });
+                        }
+                    }
+                    LensOp::DropColumn {
+                        column,
+                        backwards_default,
+                    } => {
+                        let Some(dropped) = from.column(column) else {
+                            return Err(schema_error(format!(
+                                "lens drops `{}.{column}`, but the source has no `{column}`",
+                                from.name
+                            )));
+                        };
+                        if to.columns.iter().any(|c| c.stored == dropped.stored) {
+                            continue;
+                        }
+                        let default = crate::values::to_sql(backwards_default)?
+                            .ok_or_else(|| unsupported("a NaN backwards default"))?;
+                        cells.push(LensCell {
+                            table: to.stored.clone(),
+                            column: dropped.stored.clone(),
+                            since: version,
+                            rule: LensCellRule::Dropped(default),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(cells)
+}
+
 /// Whether a policy reads rows besides the one it decides on.
 fn policy_reads_other_rows(policy: &PolicyExpr) -> bool {
     match policy {
@@ -6260,96 +6571,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         target: &Schema,
         lenses: &[MigrationLens],
     ) -> Result<Vec<crate::names::LensCell>, Error> {
-        use crate::names::{LensCell, LensCellRule};
-        let version = target.jazz.version_id();
-        let mut cells = Vec::new();
-        for lens in lenses.iter().filter(|lens| lens.target == version) {
-            let source = if lens.source == self.owner_version.get() {
-                (*self.owner()).clone()
-            } else {
-                match self.admitted().iter().find(|(id, _)| *id == lens.source) {
-                    Some((_, jazz)) => self.named(jazz),
-                    None => continue,
-                }
-            };
-            for table_lens in &lens.table_lenses {
-                let (Some(from), Some(to)) = (
-                    source.tables.get(&table_lens.source_table),
-                    target.tables.get(&table_lens.target_table),
-                ) else {
-                    continue;
-                };
-                for op in &table_lens.ops {
-                    match op {
-                        LensOp::CopyColumn {
-                            from: column,
-                            to: copy,
-                        } => {
-                            let Some(source_column) = from.column(column) else {
-                                return Err(schema_error(format!(
-                                    "lens copies `{}.{column}`, but the source has no `{column}`",
-                                    from.name
-                                )));
-                            };
-                            if from.column(copy).is_some() {
-                                return Err(schema_error(format!(
-                                    "lens copies `{}.{column}` into `{copy}`, which the source already has",
-                                    from.name
-                                )));
-                            }
-                            let Some(copy_column) = to.column(copy) else {
-                                return Err(schema_error(format!(
-                                    "lens copies `{}.{column}` into `{copy}`, which `{}` lacks",
-                                    from.name, to.name
-                                )));
-                            };
-                            if copy_column.ty != source_column.ty {
-                                return Err(unsupported(format!(
-                                    "copying {}.{column} into a column of another type",
-                                    from.name
-                                )));
-                            }
-                            let physical_schema = self.physical();
-                            let stored = physical_schema.tables.get(&to.stored);
-                            if stored
-                                .is_none_or(|stored| stored.column(&copy_column.stored).is_none())
-                            {
-                                cells.push(LensCell {
-                                    table: to.stored.clone(),
-                                    column: copy_column.stored.clone(),
-                                    since: version,
-                                    rule: LensCellRule::Copy(source_column.stored.clone()),
-                                });
-                            }
-                        }
-                        LensOp::DropColumn {
-                            column,
-                            backwards_default,
-                        } => {
-                            let Some(dropped) = from.column(column) else {
-                                return Err(schema_error(format!(
-                                    "lens drops `{}.{column}`, but the source has no `{column}`",
-                                    from.name
-                                )));
-                            };
-                            if to.columns.iter().any(|c| c.stored == dropped.stored) {
-                                continue;
-                            }
-                            let default = crate::values::to_sql(backwards_default)?
-                                .ok_or_else(|| unsupported("a NaN backwards default"))?;
-                            cells.push(LensCell {
-                                table: to.stored.clone(),
-                                column: dropped.stored.clone(),
-                                since: version,
-                                rule: LensCellRule::Dropped(default),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(cells)
+        let names = self.names();
+        let physical = self.physical();
+        let owner = self.owner();
+        let admitted = self.admitted();
+        compute_lens_cells(&names, &physical, &owner, &admitted, target, lenses)
     }
 
     /// Runs a write through the statement cache. Writes to app tables
