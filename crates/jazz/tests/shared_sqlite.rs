@@ -926,4 +926,39 @@ fn first_deployment_batches_multi_version_schema_with_defaults_enums_and_reopen(
         objects, 0,
         "rolled-back batched open must leave no tables behind"
     );
+
+    // Single-version fresh deployment (with catalogue put) also covers
+    // commit_seq.v1 in the initialization transaction so reopen does not scan.
+    let single_path = dir.path().join("single-ver.sqlite");
+    let single_pub = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .build();
+    let single = compile_schema(&single_pub);
+    let single_db = block_on(Db::open_file_with_catalogue(
+        config(single.clone()),
+        block_on(jazz::host::StoreFile::open(
+            &single_path,
+            FileOptions::default(),
+        ))
+        .unwrap(),
+        jazz::catalogue::CatalogueChange {
+            put: jazz::catalogue::CataloguePut {
+                schemas: vec![(single_pub, 1)],
+                ..Default::default()
+            },
+            admit: vec![(single.clone(), vec![])],
+        },
+    ))
+    .unwrap();
+    drop(single_db);
+    let single_reopened = open(&single_path, single);
+    assert_eq!(
+        single_reopened.seq_scans_for_test(),
+        Vec::<String>::new(),
+        "single-version fresh deployment covers commit_seq.v1 without waiting for first write"
+    );
 }
