@@ -55,6 +55,9 @@ describe("hex", () => {
       "0cae56e7-0f54421c-ba8b-54fcbfec8dd2",
       "0c-ae-56-e7-0f-54-42-1c-ba-8b-54-fc-bf-ec-8d-d2",
       "0cae56e7-0f54-421c-ba8b-54fcbfec8dd",
+      "0cae56e7-0f54-421c-ba8b-54fcbfec8ddg",
+      "0cae56e70f54421cba8b54fcbfec8dd\u00e9",
+      "0cae56e7-0f54-421c-ba8b-54fcbfec8d-2",
     ]) {
       expect(parseUuidBytes(malformed), malformed).toBeUndefined();
     }

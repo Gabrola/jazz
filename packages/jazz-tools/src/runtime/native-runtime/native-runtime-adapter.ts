@@ -908,8 +908,19 @@ type NativeRowFieldPlan = {
   includeInValues: boolean;
 };
 
+type CachedNativeRowBatchPlan = {
+  plans: NativeRowFieldPlan[];
+  decodeRecord: (raw: Uint8Array, logicalIndex: number) => Uint8Array | null;
+};
+
 const textDecoder = new Utf8Decoder({ fatal: true });
-const nativeRowFieldPlanCache = new WeakMap<WasmSchema, Map<string, NativeRowFieldPlan[]>>();
+const nativeRowFieldPlanCache = new WeakMap<WasmSchema, Map<string, CachedNativeRowBatchPlan>>();
+const tableOutputColumnsCache = new WeakMap<
+  WasmSchema[string],
+  [ColumnDescriptor[]?, ColumnDescriptor[]?]
+>();
+const tableColumnsByNameCache = new WeakMap<WasmSchema[string], Map<string, ColumnDescriptor>>();
+const defaultOutputColumnsTable = new WeakMap<readonly ColumnDescriptor[], string>();
 
 /**
  * Open a persistent native store. A store written in a storage format this
@@ -6468,6 +6479,18 @@ function terminalPayloadRowId(encoded: NativeTerminalBytes): string {
   return formatUuid(bytes.subarray(1, 17));
 }
 
+function tableColumnsMap(tableSchema: WasmSchema[string]): Map<string, ColumnDescriptor> {
+  let map = tableColumnsByNameCache.get(tableSchema);
+  if (!map) {
+    map = new Map();
+    for (const column of tableSchema.columns) {
+      if (!map.has(column.name)) map.set(column.name, column);
+    }
+    tableColumnsByNameCache.set(tableSchema, map);
+  }
+  return map;
+}
+
 function outputColumnsForTable(
   table: string,
   schema: WasmSchema,
@@ -6478,21 +6501,44 @@ function outputColumnsForTable(
   const tableSchema = resolveQueryTable(schema, table);
   if (!tableSchema) throw new Error(`missing schema for subscription table ${table}`);
   const wildcard = select === undefined;
+  if (wildcard && arraySubqueries.length === 0) {
+    let pair = tableOutputColumnsCache.get(tableSchema);
+    if (!pair) {
+      pair = [undefined, undefined];
+      tableOutputColumnsCache.set(tableSchema, pair);
+    }
+    const slot = rootTerminal ? 1 : 0;
+    let cached = pair[slot];
+    if (!cached) {
+      cached = rootTerminal
+        ? tableSchema.columns.map((column) => ({ ...column, sparse: true }))
+        : [...tableSchema.columns];
+      if (!tableSchema.columns.some((column) => isProvenanceMagicColumn(column.name))) {
+        defaultOutputColumnsTable.set(cached, table);
+      }
+      pair[slot] = cached;
+    }
+    return cached;
+  }
+
+  const columnsByName = tableColumnsMap(tableSchema);
   const selected = select ?? tableSchema.columns.map((column) => column.name);
-  const columns = selected
-    .map((columnName) => {
-      const declared = tableSchema.columns.find((column) => column.name === columnName);
-      if (declared) return wildcard && rootTerminal ? { ...declared, sparse: true } : declared;
-      const magicType = magicColumnType(columnName);
-      return magicType
-        ? ({
-            name: columnName,
-            column_type: magicType,
-            nullable: columnName === "$deletedAt" || columnName.startsWith("$deletedBy"),
-          } satisfies ColumnDescriptor)
-        : undefined;
-    })
-    .filter((column): column is ColumnDescriptor => column !== undefined);
+  const columns: ColumnDescriptor[] = [];
+  for (const columnName of selected) {
+    const declared = columnsByName.get(columnName);
+    if (declared) {
+      columns.push(wildcard && rootTerminal ? { ...declared, sparse: true } : declared);
+      continue;
+    }
+    const magicType = magicColumnType(columnName);
+    if (magicType) {
+      columns.push({
+        name: columnName,
+        column_type: magicType,
+        nullable: columnName === "$deletedAt" || columnName.startsWith("$deletedBy"),
+      });
+    }
+  }
 
   for (const subquery of arraySubqueries) {
     const childColumns = outputColumnsForTable(
@@ -7763,8 +7809,8 @@ export function rowsFromBatches(
 ): RowState[] {
   const rows: RowState[] = [];
   for (const batch of batches) {
-    const fieldPlans = nativeRowFieldPlans(batch, schema, projectedColumns);
-    const decodeRecord = createRecordValueDecoder(batch.descriptor);
+    if (batch.rows.length === 0) continue;
+    const { plans: fieldPlans, decodeRecord } = nativeRowBatchPlan(batch, schema, projectedColumns);
     for (const row of batch.rows) {
       const values: Value[] = [];
       const valuesByColumn = new Map<string, Value>();
@@ -7792,24 +7838,38 @@ export function rowsFromBatches(
   return rows;
 }
 
-function nativeRowFieldPlans(
+function nativeRowBatchPlan(
   batch: NativeRowBatch,
   schema: WasmSchema,
   projectedColumns?: readonly ColumnDescriptor[],
-): NativeRowFieldPlan[] {
-  let cache = nativeRowFieldPlanCache.get(schema);
-  if (!cache) {
-    cache = new Map();
-    nativeRowFieldPlanCache.set(schema, cache);
-  }
-  const cacheKey = nativeRowFieldPlanCacheKey(batch);
-  const cached = projectedColumns ? undefined : cache.get(cacheKey);
-  if (cached) return cached;
+): CachedNativeRowBatchPlan {
+  const effectiveProjected =
+    projectedColumns && defaultOutputColumnsTable.get(projectedColumns) !== batch.table
+      ? projectedColumns
+      : undefined;
 
-  const columns = projectedColumns ?? resolveQueryTable(schema, batch.table)?.columns ?? [];
-  const columnsByName = new Map(columns.map((column) => [column.name, column]));
-  const projectedNames = projectedColumns
-    ? new Set(projectedColumns.map((column) => column.name))
+  let cache: Map<string, CachedNativeRowBatchPlan> | undefined;
+  let cacheKey: string | undefined;
+  if (!effectiveProjected) {
+    cache = nativeRowFieldPlanCache.get(schema);
+    if (!cache) {
+      cache = new Map();
+      nativeRowFieldPlanCache.set(schema, cache);
+    }
+    cacheKey = nativeRowFieldPlanCacheKey(batch);
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  const columns = effectiveProjected ?? resolveQueryTable(schema, batch.table)?.columns ?? [];
+  const columnsByName = effectiveProjected
+    ? new Map(columns.map((column) => [column.name, column]))
+    : (() => {
+        const tableSchema = resolveQueryTable(schema, batch.table);
+        return tableSchema ? tableColumnsMap(tableSchema) : new Map<string, ColumnDescriptor>();
+      })();
+  const projectedNames = effectiveProjected
+    ? new Set(effectiveProjected.map((column) => column.name))
     : null;
   const plans: NativeRowFieldPlan[] = [];
 
@@ -7832,8 +7892,12 @@ function nativeRowFieldPlans(
     });
   }
 
-  if (!projectedColumns) cache.set(cacheKey, plans);
-  return plans;
+  const entry: CachedNativeRowBatchPlan = {
+    plans,
+    decodeRecord: createRecordValueDecoder(batch.descriptor),
+  };
+  if (cache && cacheKey) cache.set(cacheKey, entry);
+  return entry;
 }
 
 export function rowsFromRelationSnapshot(
