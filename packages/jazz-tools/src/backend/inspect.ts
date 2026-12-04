@@ -881,7 +881,7 @@ export function createInspector(deps: InspectorDeps) {
     const policy = policies?.select?.using ?? policies?.select?.with_check;
     const clauses = policyClauses(policy);
     const ids = read.rows.map((row) => String(row.id));
-    const engine = db.explainReadClauses(tableProxy(query.table), ids);
+    const engine = await db.explainReadClauses(tableProxy(query.table), ids);
     // The clause numbers are the engine's, the text ours: both must split
     // the same policy.
     if (engine.clauses !== clauses.length) {

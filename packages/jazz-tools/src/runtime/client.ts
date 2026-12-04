@@ -300,7 +300,11 @@ export interface Runtime {
     objectId: string,
     session?: Session,
   ): Promise<PermissionAdvice>;
-  explainReadClauses?(table: string, rows: string[], session: Session): ExplainedRows;
+  explainReadClauses?(
+    table: string,
+    rows: string[],
+    session: Session,
+  ): ExplainedRows | Promise<ExplainedRows>;
   requestUpdatePermissionAdvice?(
     table: string,
     objectId: string,
@@ -2377,7 +2381,11 @@ export class JazzClient {
   }
 
   /** For the Inspector's `explain`; see {@link Runtime.explainReadClauses}. */
-  explainReadClauses(table: string, rows: string[], session: Session): ExplainedRows {
+  explainReadClauses(
+    table: string,
+    rows: string[],
+    session: Session,
+  ): ExplainedRows | Promise<ExplainedRows> {
     if (!this.runtime.explainReadClauses) {
       throw new Error("explain is not supported yet by this runtime");
     }

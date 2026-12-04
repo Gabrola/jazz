@@ -24,7 +24,12 @@ const SECOND = "22222222-2222-4222-8222-222222222222";
 
 function inspector(
   permissions: unknown,
-  overrides: { clauses?: number; branchBy?: string[]; redact?: Record<string, string[]> } = {},
+  overrides: {
+    clauses?: number;
+    branchBy?: string[];
+    redact?: Record<string, string[]>;
+    asyncExplain?: boolean;
+  } = {},
 ) {
   const sessions: unknown[] = [];
   const events: InspectEvent[] = [];
@@ -41,7 +46,11 @@ function inspector(
     explainReadClauses: (_table: unknown, ids: string[]) => {
       explained.push({ ids });
       // The second row went away between the two reads.
-      return { clauses: overrides.clauses ?? 2, rows: [{ id: ids[0]!, holds: [false, true] }] };
+      const result = {
+        clauses: overrides.clauses ?? 2,
+        rows: [{ id: ids[0]!, holds: [false, true] }],
+      };
+      return overrides.asyncExplain ? Promise.resolve(result) : result;
     },
   };
   const deps = {
@@ -139,6 +148,17 @@ describe("explain", () => {
     expect(answer.body.inspectorUrl).toMatch(/#q=.*as=manager&claims=/);
 
     expect((await call({ op: "explain", query })).status).toBe(400);
+  });
+
+  it("awaits an asynchronous explainReadClauses implementation", async () => {
+    const { call, explained } = inspector(readsClaims, { asyncExplain: true });
+    const as = { userId: "manager", claims: { role: "manager" } };
+    const answer = await call({ op: "explain", query, as });
+    expect(answer.status).toBe(200);
+    expect(explained).toEqual([{ ids: [FIRST, SECOND] }]);
+    expect(
+      answer.body.rows.map((row: any) => [row.id, row.allowed, row.by, row.row.title]),
+    ).toEqual([[FIRST, true, [1], "a"]]);
   });
 
   it("refuses when its clauses and the store's don't line up", async () => {
