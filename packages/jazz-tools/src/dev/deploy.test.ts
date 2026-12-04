@@ -2,7 +2,7 @@ import type { WasmSchema } from "../drivers/types.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
 import { boundApp } from "../typed-app.js";
-import { deploy } from "./catalogue.js";
+import { deploy, publishLoadedDeployment } from "./catalogue.js";
 import type { DeploymentBody } from "./catalogue-api.js";
 
 const server = { appId: "deploy-test", serverUrl: "http://localhost:1625", adminSecret: "test" };
@@ -156,4 +156,64 @@ it("preserves bigint and byte defaults in the deployment JSON", async () => {
     }),
   );
   await deploy({ ...server, app: target, permissions });
+});
+
+it("skips POST /admin/bundles when skipIfBundlePresent is set and X-Jazz-Bundle-Ids advertises the bundle", async () => {
+  const hash = hashOf(app);
+  const calls: string[] = [];
+  const { loadBackendAppFor } = await import("./codegen-napi.js");
+  const loaded = await loadBackendAppFor(app, permissions);
+  let publishedBundle: string | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string) => {
+      calls.push(input.split("/admin/")[1]!);
+      if (input.endsWith("/migrations/graph")) {
+        return new Response(
+          JSON.stringify({
+            latestBundleSchemaHash: publishedBundle ? hash : null,
+            schemas: publishedBundle ? [hash] : [],
+            migrations: [],
+          }),
+          {
+            status: 200,
+            headers: publishedBundle ? { "x-jazz-bundle-ids": publishedBundle } : {},
+          },
+        );
+      }
+      expect(input.endsWith("/admin/bundles")).toBe(true);
+      publishedBundle = loaded.bundle;
+      return reply({
+        changed: true,
+        bundle: publishedBundle,
+        published: { schemas: [hash], migrations: [] },
+      });
+    }),
+  );
+
+  const first = await publishLoadedDeployment({ ...server, skipIfBundlePresent: true }, loaded);
+  expect(first.changed).toBe(true);
+  const second = await publishLoadedDeployment({ ...server, skipIfBundlePresent: true }, loaded);
+  expect(second.changed).toBe(false);
+  expect(second.bundle).toBe(publishedBundle);
+  expect(second.schema).toEqual({ hash, status: "already-stored" });
+  expect(calls).toEqual(["migrations/graph", "bundles", "migrations/graph"]);
+
+  // Changing permissions yields a different bundle id, which must still POST.
+  const changedLoaded = await loadBackendAppFor(app, {
+    format: 1,
+    tables: { notes: { read: "true" } },
+  });
+  const third = await publishLoadedDeployment(
+    { ...server, skipIfBundlePresent: true },
+    changedLoaded,
+  );
+  expect(third.changed).toBe(true);
+  expect(calls).toEqual([
+    "migrations/graph",
+    "bundles",
+    "migrations/graph",
+    "migrations/graph",
+    "bundles",
+  ]);
 });

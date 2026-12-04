@@ -13,7 +13,7 @@ import {
   type DeploymentResponse,
 } from "./catalogue-api.js";
 import { shortSchemaHash } from "./schema-utils.js";
-import { fetchMigrationGraph } from "./migration-graph.js";
+import { fetchMigrationGraphWithBundles } from "./migration-graph.js";
 import { isPermissionsFile, loadBackendAppFor, type PermissionsFile } from "./codegen-napi.js";
 
 export { shortSchemaHash };
@@ -50,8 +50,39 @@ export interface DeployOptions extends CatalogueServerOptions {
 
 /** A deployment Jazz's Rust loader built, with the warnings it raised. */
 export interface LoadedDeployment {
+  /** Content-addressed permissions bundle id, when computed by `loadBackendApp`. */
+  bundle?: string;
   deployment: unknown;
   warnings: string[];
+}
+
+function hasEncryptionDeclarations(deployment: DeploymentBody): boolean {
+  if (deployment.encryption === undefined || deployment.encryption === null) return false;
+  if (typeof deployment.encryption !== "object") return true;
+  const enc = deployment.encryption as { versions?: Record<string, unknown> };
+  if (enc.versions && typeof enc.versions === "object") {
+    return Object.keys(enc.versions).length > 0;
+  }
+  return Object.keys(deployment.encryption as Record<string, unknown>).length > 0;
+}
+
+function targetHasSystemOrLatestOnlyTables(deployment: DeploymentBody): {
+  hasSystemTables: boolean;
+  hasLatestOnly: boolean;
+} {
+  const target = deployment.schemas.find(({ hash }) => hash === deployment.targetSchemaHash);
+  const tables = (target?.schema as { tables?: Record<string, { history?: unknown }> } | undefined)
+    ?.tables;
+  if (!tables || typeof tables !== "object") {
+    return { hasSystemTables: false, hasLatestOnly: false };
+  }
+  let hasSystemTables = false;
+  let hasLatestOnly = false;
+  for (const [name, table] of Object.entries(tables)) {
+    if (name.startsWith(SYSTEM_PREFIX)) hasSystemTables = true;
+    if (table && typeof table === "object" && table.history === "latest") hasLatestOnly = true;
+  }
+  return { hasSystemTables, hasLatestOnly };
 }
 
 /**
@@ -62,21 +93,56 @@ export interface LoadedDeployment {
 export async function publishLoadedDeployment(
   options: CatalogueServerOptions & {
     allowDroppingHistory?: boolean;
+    /**
+     * When true (backend startup / cold start in `createJazz`), skip
+     * `POST /admin/bundles` if `GET /admin/migrations/graph` already advertises
+     * `loaded.bundle` via `X-Jazz-Bundle-Ids` and no schema/migration/encryption
+     * or unconfirmed latest-only check requires a server round-trip.
+     */
+    skipIfBundlePresent?: boolean;
   },
   loaded: LoadedDeployment,
 ): Promise<DeployResult> {
   const deployment = loaded.deployment as DeploymentBody;
-  const graph = await fetchMigrationGraph(options);
+  const { graph, bundles } = await fetchMigrationGraphWithBundles(options);
   const storedSchemas = new Set(graph.schemas);
   const storedMigrations = new Set(
     graph.migrations.map((edge) => `${edge.fromHash}:${edge.toHash}`),
   );
+  const remainingSchemas = deployment.schemas.filter(({ hash }) => !storedSchemas.has(hash));
+  const remainingMigrations = deployment.migrations.filter(
+    (edge) => !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
+  );
+  const { hasSystemTables, hasLatestOnly } = targetHasSystemOrLatestOnlyTables(deployment);
+  // Skip POSTing unchanged permissions when the caller opts in and the server
+  // already holds every schema, every migration, and this exact bundle id (and
+  // no encryption or unconfirmed latest-only history check needs server-side
+  // validation).
+  if (
+    options.skipIfBundlePresent === true &&
+    typeof loaded.bundle === "string" &&
+    bundles?.includes(loaded.bundle) &&
+    remainingSchemas.length === 0 &&
+    remainingMigrations.length === 0 &&
+    !hasEncryptionDeclarations(deployment) &&
+    !hasSystemTables &&
+    (options.allowDroppingHistory === true || !hasLatestOnly)
+  ) {
+    return {
+      changed: false,
+      published: { schemas: [], migrations: [] },
+      bundle: loaded.bundle,
+      schema: {
+        hash: deployment.targetSchemaHash,
+        status: "already-stored",
+      },
+      warnings: [...loaded.warnings, ...permissionCoverageWarnings(deployment)],
+    };
+  }
   const result = await publishDeployment(options.serverUrl, options, {
     ...deployment,
-    schemas: deployment.schemas.filter(({ hash }) => !storedSchemas.has(hash)),
-    migrations: deployment.migrations.filter(
-      (edge) => !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
-    ),
+    schemas: remainingSchemas,
+    migrations: remainingMigrations,
     allowDroppingHistory: options.allowDroppingHistory === true,
   });
   return {

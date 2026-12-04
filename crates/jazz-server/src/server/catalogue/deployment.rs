@@ -23,7 +23,8 @@ impl StoredCatalogue {
 
     /// Fail if the catalogue changed since `staged` was prepared.
     pub(crate) fn check_unchanged(&self, staged: &StagedDeployment) -> Result<(), CatalogueError> {
-        if *self.index.lock().map_err(|_| CatalogueError::LockError)? != *staged.expected() {
+        let current = self.index.lock().map_err(|_| CatalogueError::LockError)?;
+        if !Arc::ptr_eq(&current, staged.expected_arc()) && **current != *staged.expected() {
             return Err(CatalogueError::WriteError(
                 "catalogue changed while preparing deployment; fetch the graph and retry".into(),
             ));

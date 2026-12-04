@@ -66,7 +66,7 @@ pub(crate) async fn deploy_body(
             .collect(),
         None => Default::default(),
     };
-    let deployment = portable::prepare_encrypted(
+    let deployment = portable::prepare_encrypted_arc(
         &index,
         body,
         super::catalogue::unix_timestamp_millis(),
@@ -92,12 +92,17 @@ pub(crate) async fn deploy_body(
     };
     if !staged.response.changed && kept_values.is_empty() {
         // A deployment may have committed before its runtime reloaded the
-        // catalogue. Reload on retry even when there is nothing to keep.
-        if let Some(runtime) = state.runtime() {
+        // catalogue. Reload on retry when the runtime's generation lags behind
+        // `catalogue_store`, and skip the redundant reload when already synced.
+        if let Some(runtime) = state.runtime()
+            && !state.runtime_catalogue_is_synced()
+        {
+            let generation = state.catalogue_store.generation();
             runtime
                 .reload_catalogue()
                 .await
                 .map_err(DeployError::internal)?;
+            state.mark_runtime_catalogue_synced(generation);
         }
         return Ok(deployment.staged.response);
     }
@@ -125,11 +130,12 @@ pub(crate) async fn deploy_body(
             if let Ok(runtime) = &started {
                 *state.core_server_shell.write().unwrap() = Some(runtime.clone());
             }
-            state
+            let generation = state
                 .catalogue_store
                 .refresh()
                 .map_err(DeployError::internal)?;
             started?;
+            state.mark_runtime_catalogue_synced(generation);
             return Ok(deployment.staged.response);
         }
     };
@@ -160,11 +166,12 @@ pub(crate) async fn deploy_body(
     let applied = runtime
         .apply_catalogue_keeping(change, new_bundle, kept_values)
         .await;
-    state
+    let generation = state
         .catalogue_store
         .refresh()
         .map_err(DeployError::internal)?;
     applied?;
+    state.mark_runtime_catalogue_synced(generation);
     Ok(deployment.staged.response)
 }
 

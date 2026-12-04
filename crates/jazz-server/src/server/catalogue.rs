@@ -2,7 +2,8 @@ mod deployment;
 
 #[cfg(test)]
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -81,7 +82,9 @@ pub(crate) trait CatalogueStore {
 pub(crate) struct StoredCatalogue {
     /// A fixed-schema server's schema, known before any is published.
     initial_schema: Option<Schema>,
-    index: Mutex<CatalogueIndex>,
+    index: Mutex<Arc<CatalogueIndex>>,
+    /// Monotonic generation bumped on every [`Self::reindex`], starting at 1.
+    generation: AtomicU64,
     #[cfg(test)]
     test_schema_branches: Mutex<Vec<String>>,
     #[cfg(test)]
@@ -90,6 +93,19 @@ pub(crate) struct StoredCatalogue {
 }
 
 impl StoredCatalogue {
+    /// Current monotonic catalogue generation (starts at 1; increments on each refresh).
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Up to `limit` most recently published bundle ids as hex strings.
+    pub(crate) fn recent_bundle_hexes(&self, limit: usize) -> Vec<String> {
+        self.index
+            .lock()
+            .map(|index| index.recent_bundle_hexes(limit))
+            .unwrap_or_default()
+    }
+
     /// The permissions bundle published last, if any.
     #[cfg(feature = "embedded-server")]
     pub(crate) fn latest_bundle(&self) -> Option<jazz::catalogue::BundleId> {
@@ -111,7 +127,8 @@ impl StoredCatalogue {
         let index = CatalogueIndex::from_rows(&storage.read()?, initial_schema.as_ref());
         Ok(Self {
             initial_schema,
-            index: Mutex::new(index),
+            index: Mutex::new(Arc::new(index)),
+            generation: AtomicU64::new(1),
             #[cfg(test)]
             test_schema_branches: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -189,13 +206,10 @@ impl StoredCatalogue {
         Ok(index.latest_published_schema())
     }
 
-    /// The catalogue as it reads now.
-    pub(crate) fn index(&self) -> Result<CatalogueIndex, CatalogueError> {
-        Ok(self
-            .index
-            .lock()
-            .map_err(|_| CatalogueError::LockError)?
-            .clone())
+    /// The catalogue as it reads now (O(1) shared snapshot).
+    pub(crate) fn index(&self) -> Result<Arc<CatalogueIndex>, CatalogueError> {
+        let index = self.index.lock().map_err(|_| CatalogueError::LockError)?;
+        Ok(Arc::clone(&index))
     }
 
     #[cfg(test)]
@@ -207,16 +221,17 @@ impl StoredCatalogue {
         Ok(index.connection_schema_diagnostics(client_schema_hash))
     }
 
-    /// Read the catalogue again, after the runtime changed it.
-    pub(crate) fn refresh(&self) -> Result<(), CatalogueError> {
+    /// Read the catalogue again, after the runtime changed it, returning the
+    /// new monotonic generation.
+    pub(crate) fn refresh(&self) -> Result<u64, CatalogueError> {
         let storage = self.storage.lock().map_err(|_| CatalogueError::LockError)?;
         self.reindex(&storage)
     }
 
-    fn reindex(&self, storage: &CatalogueStorage) -> Result<(), CatalogueError> {
+    fn reindex(&self, storage: &CatalogueStorage) -> Result<u64, CatalogueError> {
         let index = CatalogueIndex::from_rows(&storage.read()?, self.initial_schema.as_ref());
-        *self.index.lock().map_err(|_| CatalogueError::LockError)? = index;
-        Ok(())
+        *self.index.lock().map_err(|_| CatalogueError::LockError)? = Arc::new(index);
+        Ok(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     /// Publish `put` and read the catalogue it leaves.
@@ -224,7 +239,7 @@ impl StoredCatalogue {
     fn write(&self, storage: &CatalogueStorage, put: CataloguePut) -> Result<(), CatalogueError> {
         let written = storage.put(put);
         // Whatever the outcome, serve what the store holds.
-        let reindexed = self.reindex(storage);
+        let reindexed = self.reindex(storage).map(|_| ());
         written?;
         reindexed
     }

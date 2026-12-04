@@ -4,6 +4,7 @@
 //! committing, and starting or reaching the runtime stay with each host.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use http::StatusCode;
 use jazz::catalogue::{CatalogueChange, CatalogueRows};
@@ -349,7 +350,8 @@ fn hash(text: &str) -> Result<SchemaHash, DeployError> {
 
 /// A deploy request validated against a catalogue and staged on it.
 pub struct Deployment {
-    pub prepared: PreparedDeployment,
+    prepared: Option<PreparedDeployment>,
+    encrypts: bool,
     pub staged: StagedDeployment,
     /// Initial encryption declarations to persist when the deployment
     /// commits, in [`encryption::STORED_DECLARATIONS_V1`] form. An empty set
@@ -393,23 +395,37 @@ pub fn prepare_encrypted(
     now: u64,
     kept: impl Fn(&SchemaHash) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Deployment, DeployError> {
+    prepare_encrypted_arc(&Arc::new(index.clone()), body, now, kept)
+}
+
+/// [`prepare_encrypted`] sharing `index` via [`Arc`] without cloning
+/// `CatalogueIndex` or `DeploymentCatalogue` on unchanged redeployments.
+pub(crate) fn prepare_encrypted_arc(
+    index: &Arc<CatalogueIndex>,
+    body: DeployBody,
+    now: u64,
+    kept: impl Fn(&SchemaHash) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Deployment, DeployError> {
     let DeployBody {
         request,
         encryption: declared,
     } = body;
     let declared = declared.unwrap_or_default();
-    let stored = index.deployment_catalogue();
     let schemas = request
         .schemas
         .into_iter()
         .map(|entry| Ok((hash(&entry.hash)?, entry.schema)))
         .collect::<Result<Vec<_>, DeployError>>()?;
-    let all_schemas = stored
-        .schemas
+    let submitted_schemas: HashMap<SchemaHash, &Schema> = schemas
         .iter()
-        .map(|schema| (SchemaHash::compute(schema), schema))
-        .chain(schemas.iter().map(|(hash, schema)| (*hash, schema)))
-        .collect::<HashMap<_, _>>();
+        .map(|(hash, schema)| (*hash, schema))
+        .collect();
+    let schema_of = |version: &SchemaHash| -> Option<&Schema> {
+        submitted_schemas
+            .get(version)
+            .copied()
+            .or_else(|| index.known_schema(version))
+    };
     // The declarations every version this deployment touches is judged by:
     // the target, both ends of every migration, and every version it
     // submits or declares. A version deployed before keeps the
@@ -442,7 +458,7 @@ pub fn prepare_encrypted(
                 reason,
             })
         };
-        let has_system_tables = all_schemas.get(&version).is_some_and(|schema| {
+        let has_system_tables = schema_of(&version).is_some_and(|schema| {
             schema
                 .keys()
                 .any(|name| system_tables::is_system_table(name.as_str()))
@@ -463,8 +479,7 @@ pub fn prepare_encrypted(
                 ));
             }
             (Some(stored), Some(given)) => {
-                let schema = all_schemas
-                    .get(&version)
+                let schema = schema_of(&version)
                     .ok_or(DeploymentError::MissingSchema { schema: version })?;
                 encryption::check_redeclaration(schema, stored, given).map_err(refused)?;
             }
@@ -478,18 +493,61 @@ pub fn prepare_encrypted(
             );
         }
     }
+    // Fast path for an unchanged non-encrypted redeployment (reopen / cold
+    // start): no new schemas or migrations, target is already published and
+    // admitted, no encryption declarations or system tables are involved, and
+    // the permissions bundle id is already in the catalogue. Avoids cloning
+    // `DeploymentCatalogue` and recompiling every stored schema and policy.
+    if schemas.is_empty()
+        && request.migrations.is_empty()
+        && first_declared.is_empty()
+        && declared.versions.is_empty()
+        && let Some(target_schema) = index.known_schema(&target)
+        && index.schema_published_at(&target).is_some()
+        && index.is_admitted(&target)
+        && !index
+            .known_schemas()
+            .any(jazz::tools::deployment::artifact::has_system_tables)
+        && request.permissions.keys().all(|name| {
+            !system_tables::is_system_table(name.as_str()) && target_schema.contains_key(name)
+        })
+        && index.known_schemas().all(|schema| {
+            schema.values().all(|table| {
+                table
+                    .columns
+                    .columns
+                    .iter()
+                    .all(|col| jazz::tools::public_schema::check_supported_merge_fn(col).is_ok())
+            })
+        })
+        && jazz::tools::public_schema_convert::check_deployable_json_schemas(target_schema).is_ok()
+    {
+        let permissions: jazz::catalogue::Permissions = request
+            .permissions
+            .iter()
+            .filter(|(_, policies)| **policies != TablePolicies::default())
+            .map(|(name, policies)| (*name, policies.clone()))
+            .collect();
+        if let Ok(bundle) = jazz::catalogue::bundle_id(&target, &permissions)
+            && index.contains_bundle(&bundle)
+        {
+            return Ok(Deployment {
+                prepared: None,
+                encrypts: false,
+                staged: index.stage_unchanged_arc(bundle),
+                first_declared: Vec::new(),
+            });
+        }
+    }
+    let stored = index.deployment_catalogue();
     let migrations = request
         .migrations
         .into_iter()
         .map(|migration| {
             let from = hash(&migration.from_hash)?;
             let to = hash(&migration.to_hash)?;
-            let source = all_schemas
-                .get(&from)
-                .ok_or(DeploymentError::MissingSchema { schema: from })?;
-            let target = all_schemas
-                .get(&to)
-                .ok_or(DeploymentError::MissingSchema { schema: to })?;
+            let source = schema_of(&from).ok_or(DeploymentError::MissingSchema { schema: from })?;
+            let target = schema_of(&to).ok_or(DeploymentError::MissingSchema { schema: to })?;
             // The declarations of both versions, before the lens is lowered.
             encryption::check_transition(
                 (source, declared.entries(&migration.from_hash)),
@@ -514,9 +572,13 @@ pub fn prepare_encrypted(
         &declared,
     )?;
     let mut staged = index
-        .stage_deployment(&prepared, now)
+        .stage_deployment_arc(&prepared, now)
         .map_err(|error| DeployError::invalid(staging_error(error)))?;
     staged.response.warnings = warnings;
+    let encrypts = prepared
+        .schemas()
+        .iter()
+        .any(|schema| encrypts_or_unknown(system_tables::check_e2ee_fragment(schema)));
     let first_declared = prepared
         .schemas()
         .iter()
@@ -526,7 +588,8 @@ pub fn prepare_encrypted(
         })
         .collect();
     Ok(Deployment {
-        prepared,
+        prepared: Some(prepared),
+        encrypts,
         staged,
         first_declared,
     })
@@ -542,16 +605,17 @@ impl Deployment {
     /// Whether any version this deployment publishes has Jazz's system
     /// tables or its system table fragment cannot be validated.
     pub fn encrypts(&self) -> bool {
-        self.prepared
-            .schemas()
-            .iter()
-            .any(|schema| encrypts_or_unknown(system_tables::check_e2ee_fragment(schema)))
+        self.encrypts
     }
 
     /// The schema a runtime that does not exist yet starts with: the
     /// deployment's first.
     pub fn genesis(&self) -> Result<JazzSchema, DeployError> {
-        JazzSchema::new(&self.prepared.schemas()[0]).map_err(DeployError::invalid)
+        let prepared = self
+            .prepared
+            .as_ref()
+            .ok_or_else(|| DeployError::internal("unchanged deployment has no genesis schema"))?;
+        JazzSchema::new(&prepared.schemas()[0]).map_err(DeployError::invalid)
     }
 
     /// What applying this deployment to a runtime whose catalogue holds
@@ -561,7 +625,10 @@ impl Deployment {
         &self,
         runtime_rows: &CatalogueRows,
     ) -> Result<CatalogueChange, DeployError> {
-        deployment::prepare_catalogue_change(&self.prepared, runtime_rows, self.staged.put.clone())
+        let Some(prepared) = self.prepared.as_ref() else {
+            return Ok(CatalogueChange::default());
+        };
+        deployment::prepare_catalogue_change(prepared, runtime_rows, self.staged.put.clone())
             .map_err(DeployError::invalid)
     }
 }

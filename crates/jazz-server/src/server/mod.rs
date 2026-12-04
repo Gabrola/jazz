@@ -123,6 +123,10 @@ pub struct ServerState {
     /// Serializes catalogue changes (deployments and in-process bridges)
     /// into the local runtime shell, so they reach it in commit order.
     pub(crate) runtime_catalogue_publication: tokio::sync::Mutex<()>,
+    /// The `catalogue_store.generation()` last confirmed loaded by the active
+    /// runtime shell (0 while no runtime has synced yet, or stale if an apply
+    /// committed to storage and then failed `reload_catalogue`).
+    pub(crate) runtime_catalogue_generation: std::sync::atomic::AtomicU64,
     /// Tests: the shutdown finalizer panics.
     #[cfg(test)]
     panic_during_shutdown_for_test: std::sync::atomic::AtomicBool,
@@ -165,6 +169,21 @@ impl ServerState {
     /// Return the Core runtime eligible for a client session.
     pub fn runtime_for_client(&self) -> Option<ServerRuntimeHandle> {
         self.runtime()
+    }
+
+    /// Whether the active runtime shell is known to have loaded the current
+    /// `catalogue_store` generation.
+    pub(crate) fn runtime_catalogue_is_synced(&self) -> bool {
+        let runtime_gen = self
+            .runtime_catalogue_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        runtime_gen != 0 && runtime_gen == self.catalogue_store.generation()
+    }
+
+    /// Record that the active runtime shell has loaded `generation`.
+    pub(crate) fn mark_runtime_catalogue_synced(&self, generation: u64) {
+        self.runtime_catalogue_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(any(test, feature = "embedded-server"))]

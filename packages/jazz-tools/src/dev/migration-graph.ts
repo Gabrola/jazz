@@ -61,7 +61,19 @@ export interface MigrationGraphOptions {
   adminSecret: string;
 }
 
-export async function fetchMigrationGraph(options: MigrationGraphOptions): Promise<MigrationGraph> {
+export interface MigrationGraphFetchResult {
+  graph: MigrationGraph;
+  /**
+   * Recent published permissions bundle ids advertised by the server in the
+   * additive `X-Jazz-Bundle-Ids` response header (absent on older cores or when
+   * the server's runtime catalogue needs a reload).
+   */
+  bundles?: string[];
+}
+
+export async function fetchMigrationGraphWithBundles(
+  options: MigrationGraphOptions,
+): Promise<MigrationGraphFetchResult> {
   const url = appScopedUrl(options.serverUrl, options.appId, "admin/migrations/graph");
   const response = await fetchFor(url)(url, {
     headers: { "X-Jazz-Admin-Secret": options.adminSecret },
@@ -104,7 +116,22 @@ export async function fetchMigrationGraph(options: MigrationGraphOptions): Promi
   ) {
     throw new Error("Invalid migration graph response from server.");
   }
-  return graph;
+  const bundleHeader = response.headers?.get?.("x-jazz-bundle-ids");
+  let bundles: string[] | undefined;
+  if (typeof bundleHeader === "string" && bundleHeader.trim().length > 0) {
+    const parsed = bundleHeader
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    if (parsed.length > 0 && parsed.every(isHash)) {
+      bundles = parsed;
+    }
+  }
+  return bundles ? { graph, bundles } : { graph };
+}
+
+export async function fetchMigrationGraph(options: MigrationGraphOptions): Promise<MigrationGraph> {
+  return (await fetchMigrationGraphWithBundles(options)).graph;
 }
 
 /** Render each edge, expanding each schema once so merges and cycles stay bounded. */

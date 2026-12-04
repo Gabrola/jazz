@@ -1021,3 +1021,128 @@ async fn first_deployment_checks_the_real_store_and_can_retry() {
     assert!(reopened.state.runtime().is_some());
     reopened.shutdown().await;
 }
+
+/// Unchanged redeployments short-circuit without recompiling or forcing a
+/// redundant runtime reload, `GET /admin/migrations/graph` advertises recent
+/// bundle ids in `X-Jazz-Bundle-Ids` when the runtime is synced (without
+/// altering the JSON body), and a failed catalogue reload suppresses that
+/// header until a retry recovers the runtime catalogue.
+#[tokio::test]
+async fn unchanged_redeploy_short_circuits_and_advertises_bundle_header_only_when_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = SchemaBuilder::new()
+        .table(
+            TableSchema::builder("notes")
+                .column("title", ColumnType::Text)
+                .index_only(["title"]),
+        )
+        .build();
+    let read_graph_header = |router: Router| async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/apps/{}/admin/migrations/graph", app_id()))
+            .header("X-Jazz-Admin-Secret", "test-admin")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = response
+            .headers()
+            .get("x-jazz-bundle-ids")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        (header, json)
+    };
+    let with_policy = |mut req: Value, policy: PolicyExpr| {
+        req["permissions"] = serde_json::to_value(HashMap::from([(
+            TableName::new("notes"),
+            TablePolicies::new().with_select(policy),
+        )]))
+        .unwrap();
+        req
+    };
+
+    let bundle_1 = {
+        let server = builder(Some(dir.path())).build().await.unwrap();
+        let router = create_router(server.state.clone());
+        let (before_header, _) = read_graph_header(router.clone()).await;
+        assert_eq!(before_header, None, "no bundles published yet");
+
+        let deployed = publish_ok(
+            &router,
+            with_policy(request(&base, &[&base], vec![]), PolicyExpr::True),
+        )
+        .await;
+        assert_eq!(deployed["changed"], true);
+        let bundle_1 = deployed["bundle"].as_str().unwrap().to_owned();
+        let (header, body) = read_graph_header(router.clone()).await;
+        assert_eq!(header.as_deref(), Some(bundle_1.as_str()));
+        assert!(
+            body.get("bundles").is_none(),
+            "JSON body shape must stay unchanged: {body}"
+        );
+        server.shutdown().await;
+        bundle_1
+    };
+
+    // Reopen persistent store: runtime opens cleanly on stored catalogue,
+    // header advertises bundle_1, and unchanged empty-schema/migration POST
+    // short-circuits cleanly.
+    let reopened = builder(Some(dir.path())).build().await.unwrap();
+    let router = create_router(reopened.state.clone());
+    assert!(reopened.state.runtime_catalogue_is_synced());
+    let (header, _) = read_graph_header(router.clone()).await;
+    assert_eq!(header.as_deref(), Some(bundle_1.as_str()));
+
+    let unchanged = publish_ok(
+        &router,
+        with_policy(request(&base, &[], vec![]), PolicyExpr::True),
+    )
+    .await;
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(unchanged["bundle"], bundle_1);
+    assert!(reopened.state.runtime_catalogue_is_synced());
+
+    // Inject a post-commit reload failure: bundle_2 commits to storage,
+    // runtime lags behind, so X-Jazz-Bundle-Ids MUST be omitted until retry
+    // recovers the runtime catalogue.
+    let runtime = reopened.state.runtime().expect("runtime");
+    runtime.fail_next_catalogue_reload_for_test().await;
+    let (status, _) = http(
+        &router,
+        "POST",
+        "/bundles",
+        with_policy(request(&base, &[], vec![]), PolicyExpr::False),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!reopened.state.runtime_catalogue_is_synced());
+    let (unsynced_header, _) = read_graph_header(router.clone()).await;
+    assert_eq!(
+        unsynced_header, None,
+        "unsynced runtime must not advertise bundle header so retries trigger reload"
+    );
+
+    let recovered = publish_ok(
+        &router,
+        with_policy(request(&base, &[], vec![]), PolicyExpr::False),
+    )
+    .await;
+    assert_eq!(recovered["changed"], false);
+    let bundle_2 = recovered["bundle"].as_str().unwrap().to_owned();
+    assert_ne!(bundle_2, bundle_1);
+    assert!(reopened.state.runtime_catalogue_is_synced());
+    let (recovered_header, _) = read_graph_header(router).await;
+    let advertised: Vec<&str> = recovered_header
+        .as_deref()
+        .expect("synced header after recovery")
+        .split(',')
+        .collect();
+    assert!(advertised.contains(&bundle_2.as_str()));
+    assert!(advertised.contains(&bundle_1.as_str()));
+    reopened.shutdown().await;
+}

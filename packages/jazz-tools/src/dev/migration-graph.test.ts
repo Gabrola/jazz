@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fetchMigrationGraph,
+  fetchMigrationGraphWithBundles,
   combineMigrationGraphs,
   renderMigrationGraph,
   type MigrationGraph,
@@ -259,6 +260,25 @@ describe("migration graph", () => {
     await expect(fetchMigrationGraph(options)).rejects.toThrow("Migration graph fetch failed: 401");
     await expect(fetchMigrationGraph(options)).rejects.toThrow("Invalid migration graph response");
     await expect(fetchMigrationGraph(options)).rejects.toThrow("Invalid migration graph response");
+  });
+
+  it("parses additive X-Jazz-Bundle-Ids header without changing MigrationGraph shape", async () => {
+    const history = graph([a], [], a);
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(history, { headers: { "x-jazz-bundle-ids": `${b},${a}` } }),
+      )
+      .mockResolvedValueOnce(Response.json(history, { headers: { "x-jazz-bundle-ids": "bad" } }))
+      .mockResolvedValueOnce(Response.json(history));
+    vi.stubGlobal("fetch", fetch);
+    const options = { appId: "app", serverUrl: "https://example.test", adminSecret: "secret" };
+    await expect(fetchMigrationGraphWithBundles(options)).resolves.toEqual({
+      graph: history,
+      bundles: [b, a],
+    });
+    await expect(fetchMigrationGraphWithBundles(options)).resolves.toEqual({ graph: history });
+    await expect(fetchMigrationGraph(options)).resolves.toEqual(history);
   });
 });
 

@@ -825,9 +825,9 @@ fn structural(schema: &PublicSchema) -> PublicSchema {
     schema
 }
 
-/// The structural hash of `schema` (its policies cleared).
+/// The structural hash of `schema` (`SchemaHash::compute` ignores policies).
 pub(crate) fn structural_hash(schema: &PublicSchema) -> SchemaHash {
-    SchemaHash::compute(&structural(schema))
+    SchemaHash::compute(schema)
 }
 
 /// The structural hash of `schema` and its definition.
@@ -1307,7 +1307,22 @@ pub(crate) async fn record_equivalent<Driver: SqlConnection + Send>(
     if schema.public_schema().is_empty() && !schema.tables().is_empty() {
         return Ok(());
     }
-    let (hash, def) = structural_def(schema.public_schema())?;
+    let hash = structural_hash(schema.public_schema());
+    // Common reopen path: this exact structural hash is already recorded in
+    // `_jazz_schemas`, so skip cloning and canonical JSON encoding.
+    let present: Option<i64> = conn
+        .cached_row(
+            "SELECT 1 FROM _jazz_schemas WHERE hash = ?1 LIMIT 1",
+            [hash.as_bytes().to_vec()],
+            |r| r.get(0),
+        )
+        .await
+        .optional()
+        .map_err(storage)?;
+    if present.is_some() {
+        return Ok(());
+    }
+    let (_, def) = structural_def(schema.public_schema())?;
     (async {
         let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, NULL, ?2) \
