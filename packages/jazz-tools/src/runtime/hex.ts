@@ -46,9 +46,12 @@ export function formatUuidAt(bytes: ArrayLike<number>, offset: number): string {
   );
 }
 
-const HYPHENATED_UUID =
-  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-const SIMPLE_UUID = /^[0-9a-fA-F]{32}$/;
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i += 1) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i += 1) {
+  HEX_NIBBLE[65 + i] = 10 + i;
+  HEX_NIBBLE[97 + i] = 10 + i;
+}
 
 /**
  * The 16 bytes of UUID text, or undefined unless it is hyphenated
@@ -56,11 +59,34 @@ const SIMPLE_UUID = /^[0-9a-fA-F]{32}$/;
  * reads too. Dashes anywhere else are refused.
  */
 export function parseUuidBytes(text: string): Uint8Array | undefined {
-  if (!HYPHENATED_UUID.test(text) && !SIMPLE_UUID.test(text)) return undefined;
-  const hex = text.replaceAll("-", "");
+  const len = text.length;
+  let hyphenated: boolean;
+  if (len === 36) {
+    if (
+      text.charCodeAt(8) !== 45 ||
+      text.charCodeAt(13) !== 45 ||
+      text.charCodeAt(18) !== 45 ||
+      text.charCodeAt(23) !== 45
+    ) {
+      return undefined;
+    }
+    hyphenated = true;
+  } else if (len === 32) {
+    hyphenated = false;
+  } else {
+    return undefined;
+  }
   const bytes = new Uint8Array(16);
+  let pos = 0;
   for (let i = 0; i < 16; i += 1) {
-    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (hyphenated && (i === 4 || i === 6 || i === 8 || i === 10)) pos += 1;
+    const c1 = text.charCodeAt(pos);
+    const c2 = text.charCodeAt(pos + 1);
+    const hi = c1 < 128 ? HEX_NIBBLE[c1]! : -1;
+    const lo = c2 < 128 ? HEX_NIBBLE[c2]! : -1;
+    if ((hi | lo) < 0) return undefined;
+    bytes[i] = (hi << 4) | lo;
+    pos += 2;
   }
   return bytes;
 }

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { testApp } from "../../testing/test-app.js";
 import type { ColumnDescriptor, WasmSchema } from "../../drivers/types.js";
 import { createRecord } from "./native-codec.js";
-import { decodeNestedRowBytes, formatUuid, rowsFromBatches } from "./native-runtime-adapter.js";
+import {
+  decodeNestedRowBytes,
+  formatUuid,
+  rowsFromBatches,
+  subscriptionOutputColumns,
+} from "./native-runtime-adapter.js";
 import { nativeRowFieldPlanCacheKey, valueTypeCacheKey } from "./native-row-descriptor-key.js";
 
 describe("formatUuid", () => {
@@ -604,4 +609,33 @@ it("preserves unsigned bigint results above JavaScript and signed-i64 ranges", (
     schema,
   );
   expect(row!.valuesByColumn?.get("count")).toEqual({ type: "BigInt", value: maximum });
+});
+
+it("keeps nativeRowFieldPlanCacheKey injective across delimiter characters and reuses cached default output columns", () => {
+  expect(
+    nativeRowFieldPlanCacheKey({
+      table: "a|1",
+      descriptor: [{ kind: "result-field", name: "b", valueType: { tag: 8 } }],
+    }),
+  ).not.toBe(
+    nativeRowFieldPlanCacheKey({
+      table: "a",
+      descriptor: [{ kind: "result-field", name: "1|b", valueType: { tag: 8 } }],
+    }),
+  );
+
+  const schema = {
+    notes: {
+      columns: [
+        { name: "title", column_type: { type: "Text" }, nullable: false },
+        { name: "count", column_type: { type: "Integer" }, nullable: false },
+      ],
+    },
+  } satisfies WasmSchema;
+  const first = subscriptionOutputColumns(JSON.stringify({ table: "notes" }), schema);
+  const second = subscriptionOutputColumns(JSON.stringify({ table: "notes" }), schema);
+  expect(first.rootColumns).toBe(second.rootColumns);
+  expect(
+    rowsFromBatches([{ table: "notes", descriptor: [], rows: [] }], schema, first.rootColumns),
+  ).toEqual([]);
 });
