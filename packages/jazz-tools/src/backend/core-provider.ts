@@ -7,6 +7,7 @@ import {
 
 import type {
   JazzCoreBackendBridge,
+  JazzCoreBackendResult,
   JazzCoreBackendSubEvent,
   JazzCoreSocketEvent,
 } from "jazz-napi";
@@ -149,6 +150,7 @@ export interface JazzCore {
   openBackendBridge?(
     bundle: string,
     onEvent: (error: Error | null, event: JazzCoreBackendSubEvent) => void,
+    onReply: (error: Error | null, reply: JazzCoreBackendResult) => void,
   ): Promise<JazzCoreBackendBridge>;
   close(): Promise<void>;
 }

@@ -329,7 +329,48 @@ pub enum BackendSubEvent {
     },
 }
 
-pub(super) type BackendOpReply = oneshot::Sender<Result<BackendReply, BackendError>>;
+/// Reply target for one [`BackendOp`]: either a `oneshot` channel (for Rust
+/// async callers) or a direct callback invoked on the store thread (for N-API
+/// callers, avoiding per-op Tokio tasks and `ThreadsafeFunction` allocations).
+pub(super) enum BackendOpReply {
+    Oneshot(oneshot::Sender<Result<BackendReply, BackendError>>),
+    Callback(DirectReply),
+}
+
+pub(super) type DirectReplyFn = Box<dyn FnOnce(Result<BackendReply, BackendError>) + Send>;
+
+pub(super) struct DirectReply(Option<DirectReplyFn>);
+
+impl DirectReply {
+    fn new(f: impl FnOnce(Result<BackendReply, BackendError>) + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+
+    fn send(mut self, outcome: Result<BackendReply, BackendError>) {
+        if let Some(f) = self.0.take() {
+            f(outcome);
+        }
+    }
+}
+
+impl Drop for DirectReply {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(Err(BackendError::closed("Jazz backend bridge is closed")));
+        }
+    }
+}
+
+impl BackendOpReply {
+    pub(super) fn send(self, outcome: Result<BackendReply, BackendError>) {
+        match self {
+            Self::Oneshot(tx) => {
+                let _ = tx.send(outcome);
+            }
+            Self::Callback(cb) => cb.send(outcome),
+        }
+    }
+}
 
 /// Sendable handle to one open embedded backend bridge.
 ///
@@ -371,12 +412,36 @@ impl BackendBridgeHandle {
             let _ = tx.send(Err(BackendError::closed("Jazz backend bridge is closed")));
             return rx;
         }
-        if let Err(error) = self.runtime.dispatch(Job::BackendOp(self.id, op, tx)) {
+        if let Err(error) =
+            self.runtime
+                .dispatch(Job::BackendOp(self.id, op, BackendOpReply::Oneshot(tx)))
+        {
             // `tx` was moved into `Job::BackendOp` and dropped on send error,
             // so `rx.await` reports the channel closure cleanly.
             let _ = error;
         }
         rx
+    }
+
+    /// Synchronously enqueue `op` onto the store thread in FIFO order and
+    /// deliver its outcome directly to `on_reply` from the store thread
+    /// (bypassing Tokio and per-operation oneshot channels).
+    ///
+    /// If the bridge or store closes before `op` executes, `on_reply` is
+    /// guaranteed to be called once with a `Closed` error.
+    pub fn enqueue_with(
+        &self,
+        op: BackendOp,
+        on_reply: impl FnOnce(Result<BackendReply, BackendError>) + Send + 'static,
+    ) {
+        let reply = DirectReply::new(on_reply);
+        if self.closed.load(Ordering::Acquire) {
+            reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
+            return;
+        }
+        let _ = self
+            .runtime
+            .dispatch(Job::BackendOp(self.id, op, BackendOpReply::Callback(reply)));
     }
 
     /// Synchronously enqueue bridge closure behind all previously enqueued ops.
@@ -837,7 +902,7 @@ impl<C: jazz::storage::SqlConnection + Send> BackendBridgeSession<C> {
             let _ = block_on(db.abort_streaming_value_upload(stream.upload));
         }
         for parked in self.parked {
-            let _ = parked
+            parked
                 .reply
                 .send(Err(BackendError::closed("Jazz backend bridge closed")));
         }
@@ -1060,7 +1125,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         reply: BackendOpReply,
     ) -> bool {
         let Some(bridge) = self.backend_bridges.get_mut(&id) else {
-            let _ = reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
+            reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
             return false;
         };
         if !bridge.parked.is_empty() {
@@ -1095,7 +1160,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 .push_front(ParkedBackendOp { op, reply, ran_at });
             return true;
         }
-        let _ = reply.send(outcome);
+        reply.send(outcome);
         false
     }
 
@@ -2683,6 +2748,49 @@ mod tests {
         );
 
         bridge.close_async().await.unwrap();
+        store.close().unwrap();
+    }
+
+    /// `enqueue_with` invokes the reply callback directly from the store thread
+    /// without a Tokio oneshot hop, and delivers a `Closed` error if called
+    /// after bridge closure.
+    #[tokio::test]
+    async fn bridge_enqueue_with_delivers_replies_and_closed_error_after_close() {
+        let (store, bridge, _events) = open_notes_bridge().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        bridge.enqueue_with(
+            BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            },
+            move |outcome| {
+                let _ = tx.send(outcome);
+            },
+        );
+        let reply = rx.recv().unwrap().expect("direct query reply");
+        assert_eq!(decode_row_count(reply), 0);
+
+        bridge.close_async().await.unwrap();
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        bridge.enqueue_with(
+            BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            },
+            move |outcome| {
+                let _ = closed_tx.send(outcome);
+            },
+        );
+        let err = closed_rx
+            .recv()
+            .unwrap()
+            .expect_err("op after close must report Closed");
+        assert_eq!(err.code, "Closed");
         store.close().unwrap();
     }
 }

@@ -65,7 +65,11 @@ import {
   type BackendSchemaInput,
 } from "./create-jazz-context.js";
 import { EmbeddedBackendRuntime } from "./embedded-backend-runtime.js";
-import type { JazzCoreBackendBridge, JazzCoreBackendSubEvent } from "jazz-napi";
+import type {
+  JazzCoreBackendBridge,
+  JazzCoreBackendResult,
+  JazzCoreBackendSubEvent,
+} from "jazz-napi";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
@@ -869,6 +873,7 @@ export interface OpenEmbeddedBackendSessionConfig {
   openBridge: (
     bundle: string,
     onEvent: (error: Error | null, event: JazzCoreBackendSubEvent) => void,
+    onReply: (error: Error | null, reply: JazzCoreBackendResult) => void,
   ) => Promise<JazzCoreBackendBridge>;
 }
 
@@ -884,14 +889,26 @@ export async function openEmbeddedBackendSession(
 ): Promise<{ client: JazzClient; close(): Promise<void> }> {
   let runtime: EmbeddedBackendRuntime | undefined;
   const bufferedEvents: JazzCoreBackendSubEvent[] = [];
-  const bridge = await config.openBridge(config.bundle, (error, event) => {
-    if (error) return;
-    if (runtime) {
-      runtime.handleSubscriptionEvent(event);
-    } else {
-      bufferedEvents.push(event);
-    }
-  });
+  const bufferedReplies: JazzCoreBackendResult[] = [];
+  const bridge = await config.openBridge(
+    config.bundle,
+    (error, event) => {
+      if (error) return;
+      if (runtime) {
+        runtime.handleSubscriptionEvent(event);
+      } else {
+        bufferedEvents.push(event);
+      }
+    },
+    (error, reply) => {
+      if (error) return;
+      if (runtime) {
+        runtime.handleReply(reply);
+      } else {
+        bufferedReplies.push(reply);
+      }
+    },
+  );
 
   const nodeId = randomUUID();
   let context: JazzContext;
@@ -915,6 +932,9 @@ export async function openEmbeddedBackendSession(
             declaredEntries(resolveSchemaSource(config.app)),
           );
           runtime = created;
+          for (const reply of bufferedReplies.splice(0)) {
+            created.handleReply(reply);
+          }
           for (const event of bufferedEvents.splice(0)) {
             created.handleSubscriptionEvent(event);
           }
