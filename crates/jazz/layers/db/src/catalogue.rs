@@ -752,7 +752,25 @@ pub(crate) async fn record_admitted<Driver: SqlConnection + Send>(
     if schema.public_schema().is_empty() && !schema.tables().is_empty() {
         return Ok(());
     }
-    let (hash, def) = structural_def(schema.public_schema())?;
+    let hash = structural_hash(schema.public_schema());
+    // When `catalogue::put` already inserted this schema's row in the same
+    // transaction (fresh deployments), set `n` in place without cloning the
+    // schema and re-serializing its canonical JSON.
+    let updated = (async {
+        let mut statement = conn.prepare(
+            "UPDATE _jazz_schemas SET n = COALESCE(n, ?2) WHERE hash = ?1",
+            true,
+        )?;
+        statement
+            .execute(params![hash.as_bytes().to_vec(), n])
+            .await
+    })
+    .await
+    .map_err(storage)?;
+    if updated > 0 {
+        return Ok(());
+    }
+    let (_, def) = structural_def(schema.public_schema())?;
     (async {
         let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, ?2, NULL, ?3) \

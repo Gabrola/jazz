@@ -1719,6 +1719,57 @@ impl Schema {
         }
         Ok(ddl)
     }
+
+    /// Merge `other` into `self` in memory without emitting DDL, recording the
+    /// SQL `DEFAULT` literal for every column added to an already-present
+    /// table. Used when initializing a fresh store with multiple admitted
+    /// schema versions so each table is created once with its final unioned
+    /// column list instead of issuing `ALTER TABLE ADD COLUMN` per column.
+    pub(crate) fn union_plan(
+        &mut self,
+        other: &Schema,
+        added_defaults: &mut std::collections::HashMap<(String, String), String>,
+    ) -> Result<(), Error> {
+        for table in other.tables.values() {
+            let name = &table.stored;
+            match self.tables.get_mut(name) {
+                None => {
+                    self.tables.insert(name.clone(), table.physical());
+                }
+                Some(physical) => {
+                    for column in &table.columns {
+                        if let Some(stored) = physical
+                            .columns
+                            .iter_mut()
+                            .find(|stored| stored.stored == column.stored)
+                        {
+                            stored.ty = column.ty.clone();
+                            stored.json = column.json;
+                            stored.variants = column.variants.clone();
+                            stored.tags = column.tags.clone();
+                            continue;
+                        }
+                        // An enum default is its tag (see [`EnumTags`]).
+                        let default = match &column.default {
+                            Some(value) => sql_literal(column.cell_sql(value)?)?,
+                            None => "NULL".to_owned(),
+                        };
+                        added_defaults.insert((name.clone(), column.stored.clone()), default);
+                        let mut stored = column.clone();
+                        stored.name = column.stored.clone();
+                        physical.columns.push(stored);
+                    }
+                    for index in &table.indexes {
+                        let index = table.stored_index(index);
+                        if !physical.indexes.contains(&index) {
+                            physical.indexes.push(index);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A stored column only versions other than the current one name, in
@@ -1812,11 +1863,28 @@ impl Table {
     /// DDL for one table. Columns are declared without a type so SQLite
     /// keeps every value's storage class as bound (no affinity coercion).
     pub fn ddl(&self) -> String {
+        self.ddl_with_defaults(None)
+    }
+
+    /// [`Self::ddl`], adding `DEFAULT <lit>` on columns present in
+    /// `added_defaults` (columns introduced by a later schema version during
+    /// batched fresh-store initialization, matching `ALTER TABLE ADD COLUMN`).
+    pub(crate) fn ddl_with_defaults(
+        &self,
+        added_defaults: Option<&std::collections::HashMap<(String, String), String>>,
+    ) -> String {
         let table = self;
         let mut sql = String::new();
         let columns: String = table
             .stored()
-            .map(|column| format!(", {}", column_def(column)))
+            .map(|column| {
+                match added_defaults
+                    .and_then(|map| map.get(&(table.stored.clone(), column.stored.clone())))
+                {
+                    Some(default) => format!(", {} DEFAULT {default}", column_def(column)),
+                    None => format!(", {}", column_def(column)),
+                }
+            })
             .collect();
         let name = quote(&table.stored);
         let history = quote(&format!("{}__h", table.stored));
