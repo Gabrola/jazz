@@ -250,6 +250,9 @@ pub enum BackendReply {
     Written {
         row: [u8; 16],
         seq: u64,
+        /// Public `TransactionId` hex for committed writes (matching `history.$transactionId`);
+        /// `None` for staged transaction writes that have not committed yet.
+        tx_id: Option<String>,
     },
     Snapshot {
         snapshot: Vec<u8>,
@@ -910,28 +913,80 @@ fn staged(
         Ok(_) => Ok(BackendReply::Written {
             row: *row.as_bytes(),
             seq: 0,
+            tx_id: None,
         }),
         Err(error)
-            if error.is_apply_time_rejection() || error.code == ErrorCode::TransactionConflict =>
+            if error.is_apply_time_rejection()
+                || error.is_authorization_denied()
+                || error.code == ErrorCode::TransactionConflict =>
         {
             tx.refused.get_or_insert(error);
             Ok(BackendReply::Written {
                 row: *row.as_bytes(),
                 seq: 0,
+                tx_id: None,
             })
         }
         Err(error) => Err(BackendError::from_db(&error)),
     }
 }
 
-fn written(write: Result<WriteHandle, Error>) -> Result<BackendReply, BackendError> {
+fn written<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    write: Result<WriteHandle, Error>,
+) -> Result<BackendReply, BackendError> {
     match write {
-        Ok(write) => Ok(BackendReply::Written {
-            row: *write.row_uuid().as_bytes(),
-            seq: write.mergeable_tx_id(),
-        }),
+        Ok(write) => {
+            let seq = write.mergeable_tx_id();
+            Ok(BackendReply::Written {
+                row: *write.row_uuid().as_bytes(),
+                seq,
+                tx_id: Some(db.committed_transaction_id(seq).to_string()),
+            })
+        }
         Err(error) => Err(BackendError::from_db(&error)),
     }
+}
+
+/// Resolve the effective auth for an operation inside an open transaction:
+/// when the transaction is bound to a session or attribution, staged ops
+/// inherit it (when `System`) or must repeat the same principal.
+fn tx_auth(bound: &BackendAuth, op: &BackendAuth) -> Result<BackendAuth, BackendError> {
+    match (bound, op) {
+        (BackendAuth::System, op) => Ok(op.clone()),
+        (bound, BackendAuth::System) => Ok(bound.clone()),
+        (BackendAuth::Session { author: a, .. }, BackendAuth::Session { author: b, .. })
+            if a == b =>
+        {
+            Ok(bound.clone())
+        }
+        (BackendAuth::Attribution { author: a }, BackendAuth::Attribution { author: b })
+            if a == b =>
+        {
+            Ok(bound.clone())
+        }
+        _ => Err(BackendError::argument(
+            "a staged operation's identity must match its open transaction's bound identity",
+        )),
+    }
+}
+
+fn resolve_tx<C: jazz::storage::SqlConnection + Send>(
+    bridge: &BackendBridgeSession<C>,
+    transaction: &Option<String>,
+    op_auth: &BackendAuth,
+) -> Result<(Option<OpenTransactionId>, BackendAuth), BackendError> {
+    let Some(tx) = transaction else {
+        return Ok((None, op_auth.clone()));
+    };
+    let id = open_transaction(tx).map_err(BackendError::from_host)?;
+    let Some(open) = bridge.transactions.get(&id) else {
+        return Err(BackendError::argument(format!(
+            "transaction {tx} is not open in this bridge"
+        )));
+    };
+    let effective = tx_auth(&open.auth, op_auth)?;
+    Ok((Some(id), effective))
 }
 
 impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
@@ -1220,10 +1275,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
         } => {
             let opts =
                 read_opts(&parse_options_json(options_json)?).map_err(BackendError::from_host)?;
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
             let decoded: Query = jazz::query::decode_client_query_postcard(query)
                 .map_err(|error| BackendError::argument(format!("undecodable query: {error}")))?;
             if let Some(keyless) = &bridge.keyless {
@@ -1232,8 +1284,13 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     .map_err(|error| BackendError::from_db(&error))?;
             }
             let table_name = decoded.table.clone();
-            let read =
-                block_on(db.all_serialized_query(query, opts, open, auth.read_scope(), None));
+            let read = block_on(db.all_serialized_query(
+                query,
+                opts,
+                open,
+                effective_auth.read_scope(),
+                None,
+            ));
             if let Err(error) = &read {
                 *missing |= waits_on_nodes(error);
             }
@@ -1305,16 +1362,20 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
             let cells = decode_cells(cells).map_err(BackendError::from_host)?;
             let mut options = insert_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
             if let Some(keyless) = &bridge.keyless {
                 keyless
                     .check_write_cells(table, &cells)
                     .map_err(|error| BackendError::from_db(&error))?;
             }
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let row = *options.row_id.get_or_insert_with(|| db.next_row_id());
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open).insert(table, cells, options).await
@@ -1325,7 +1386,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.insert(table, cells, options).await
                     }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1341,11 +1402,8 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
             let patch = decode_cells(patch).map_err(BackendError::from_host)?;
             let mut options = update_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
             if let Some(keyless) = &bridge.keyless {
                 keyless
                     .check_write_cells(table, &patch)
@@ -1355,10 +1413,13 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     return Err(BackendError::from_db(&error));
                 }
             }
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open).update(table, row, patch, options).await
                     }));
@@ -1368,7 +1429,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.update(table, row, patch, options).await
                     }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1384,11 +1445,8 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
             let cells = decode_cells(cells).map_err(BackendError::from_host)?;
             let mut options = upsert_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
             if let Some(keyless) = &bridge.keyless {
                 keyless
                     .check_write_cells(table, &cells)
@@ -1398,10 +1456,13 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     return Err(BackendError::from_db(&error));
                 }
             }
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open).upsert(table, row, cells, options).await
                     }));
@@ -1411,7 +1472,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.upsert(table, row, cells, options).await
                     }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1425,11 +1486,15 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
             let row = RowUuid::from_bytes(*row);
             let mut options = delete_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open).delete(table, row, options).await
                     }));
@@ -1440,7 +1505,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                         block_on(db.with_scoped_claims(scoped, async || {
                             db.delete(table, row, options).await
                         }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1460,11 +1525,8 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                 .map_err(BackendError::from_host)?;
             let mut options = restore_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
             if let (Some(keyless), Some(cells)) = (&bridge.keyless, &cells) {
                 keyless
                     .check_write_cells(table, cells)
@@ -1474,10 +1536,13 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     return Err(BackendError::from_db(&error));
                 }
             }
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open).restore(table, row, cells, options).await
                     }));
@@ -1487,7 +1552,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.restore(table, row, cells, options).await
                     }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1510,11 +1575,8 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                 })?;
             let mut options = update_options(&parse_options_json(options_json)?)
                 .map_err(BackendError::from_host)?;
-            options.identity = auth.write_identity();
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
+            options.identity = effective_auth.write_identity();
             if let Some(keyless) = &bridge.keyless {
                 keyless
                     .check_large_value_updates(table, &patch, &mutations)
@@ -1524,10 +1586,13 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     return Err(BackendError::from_db(&error));
                 }
             }
-            let scoped = auth.scoped_claims();
-            match transaction {
-                Some(tx) => {
-                    let (open, state) = bridge_tx(bridge, tx)?;
+            let scoped = effective_auth.scoped_claims();
+            match open {
+                Some(open) => {
+                    let state = bridge
+                        .transactions
+                        .get_mut(&open)
+                        .expect("validated by resolve_tx");
                     let res = block_on(db.with_scoped_claims(scoped, async || {
                         db.tx_ref(open)
                             .update_with_large_value_mutations(
@@ -1542,7 +1607,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                         db.update_with_large_value_mutations(table, row, patch, mutations, options)
                             .await
                     }));
-                    written(noted(res))
+                    written(db, noted(res))
                 }
             }
         }
@@ -1606,6 +1671,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
             Ok(BackendReply::Written {
                 row: [0; 16],
                 seq: receipt.0,
+                tx_id: Some(db.committed_transaction_id(receipt.0).to_string()),
             })
         }
         BackendOp::Rollback { transaction } => {
@@ -1649,10 +1715,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     "an upload with this id is already open",
                 ));
             }
-            let open = match transaction {
-                Some(tx) => Some(bridge_tx(bridge, tx)?.0),
-                None => None,
-            };
+            let (open, effective_auth) = resolve_tx(bridge, transaction, auth)?;
             let mutation = streaming_mutation(mutation)?;
             let (updated_at_ms, head, base) = stream_options(&parse_options_json(options_json)?)?;
             let cells = decode_cells(cells).map_err(BackendError::from_host)?;
@@ -1686,7 +1749,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                     head,
                     base,
                     transaction: open,
-                    auth: auth.clone(),
+                    auth: effective_auth,
                 },
             );
             Ok(BackendReply::Ok)
@@ -1748,7 +1811,7 @@ fn execute_backend_op<C: jazz::storage::SqlConnection + Send>(
                 )
                 .await
             }));
-            written(write)
+            written(db, write)
         }
         BackendOp::AbortStream { stream } => {
             let Some(open) = bridge.streams.remove(stream) else {
@@ -2298,6 +2361,174 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        bridge.close_async().await.unwrap();
+        store.close().unwrap();
+    }
+
+    /// Committed writes and transactions return canonical 32-hex `TransactionId`s
+    /// (matching `history.$transactionId`), staged `AuthorizationDenied` refusals
+    /// defer to commit instead of throwing raw `write_rejected` during staging,
+    /// and a transaction's bound identity applies to staged ops that omit auth.
+    #[tokio::test]
+    async fn bridge_returns_canonical_tx_id_defers_staged_auth_denial_and_binds_tx_auth() {
+        let (store, bridge, _events) = open_notes_bridge().await;
+        let alice = AuthorSubject::authenticated("https://auth.example", "alice").unwrap();
+        let bob = AuthorSubject::authenticated("https://auth.example", "bob").unwrap();
+        let alice_auth = BackendAuth::Session {
+            author: alice,
+            claims: org_claim("acme"),
+        };
+        let bob_auth = BackendAuth::Session {
+            author: bob,
+            claims: org_claim("acme"),
+        };
+
+        // 1. Standalone insert returns canonical 32-hex TransactionId.
+        let inserted = bridge
+            .enqueue(BackendOp::Insert {
+                table: "notes".to_owned(),
+                cells: encode_cells(&[
+                    ("owner", Value::String(alice.principal_parts().1)),
+                    ("org", Value::String("acme".to_owned())),
+                    ("body", Value::String("v1".to_owned())),
+                ]),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: alice_auth.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (row_id, insert_tx_id) = match inserted {
+            BackendReply::Written {
+                row,
+                seq,
+                tx_id: Some(tx_id),
+            } => {
+                assert!(seq > 0);
+                assert_eq!(tx_id.len(), 32);
+                assert!(tx_id.bytes().all(|b| b.is_ascii_hexdigit()));
+                (row, tx_id)
+            }
+            other => panic!("expected Written with tx_id, got {other:?}"),
+        };
+
+        // 2. Serializable transaction bound to Bob inherits Bob's identity on staged
+        //    ops with System auth, defers AuthorizationDenied until commit, and
+        //    rejects commit with authorization_denied.
+        let tx_denied = "33333333333333333333333333333333".to_owned();
+        bridge
+            .enqueue(BackendOp::Begin {
+                transaction: tx_denied.clone(),
+                kind: "serializable".to_owned(),
+                auth: bob_auth.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let staged_reply = bridge
+            .enqueue(BackendOp::Update {
+                table: "notes".to_owned(),
+                row: row_id,
+                patch: encode_cells(&[("body", Value::String("forbidden".to_owned()))]),
+                options_json: "{}".to_owned(),
+                transaction: Some(tx_denied.clone()),
+                auth: BackendAuth::System,
+            })
+            .await
+            .unwrap()
+            .expect("staged authorization denial must defer to commit");
+        assert!(matches!(
+            staged_reply,
+            BackendReply::Written {
+                seq: 0,
+                tx_id: None,
+                ..
+            }
+        ));
+        let commit_err = bridge
+            .enqueue(BackendOp::Commit {
+                transaction: tx_denied,
+            })
+            .await
+            .unwrap()
+            .expect_err("commit must fail with authorization_denied");
+        assert_eq!(commit_err.code, "write_rejected");
+        assert_eq!(commit_err.reason.as_deref(), Some("authorization_denied"));
+
+        // 3. Mismatched explicit principal inside a bound transaction is refused.
+        let tx_mismatch = "44444444444444444444444444444444".to_owned();
+        bridge
+            .enqueue(BackendOp::Begin {
+                transaction: tx_mismatch.clone(),
+                kind: "mergeable".to_owned(),
+                auth: alice_auth.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mismatch = bridge
+            .enqueue(BackendOp::Update {
+                table: "notes".to_owned(),
+                row: row_id,
+                patch: encode_cells(&[("body", Value::String("wrong-user".to_owned()))]),
+                options_json: "{}".to_owned(),
+                transaction: Some(tx_mismatch.clone()),
+                auth: bob_auth,
+            })
+            .await
+            .unwrap()
+            .expect_err("mismatched principal must be refused");
+        assert_eq!(mismatch.code, "Argument");
+        bridge
+            .enqueue(BackendOp::Rollback {
+                transaction: tx_mismatch,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 4. Allowed transaction commit returns a distinct canonical 32-hex TransactionId.
+        let tx_ok = "55555555555555555555555555555555".to_owned();
+        bridge
+            .enqueue(BackendOp::Begin {
+                transaction: tx_ok.clone(),
+                kind: "mergeable".to_owned(),
+                auth: alice_auth.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        bridge
+            .enqueue(BackendOp::Update {
+                table: "notes".to_owned(),
+                row: row_id,
+                patch: encode_cells(&[("body", Value::String("v2".to_owned()))]),
+                options_json: "{}".to_owned(),
+                transaction: Some(tx_ok.clone()),
+                auth: alice_auth,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let committed = bridge
+            .enqueue(BackendOp::Commit { transaction: tx_ok })
+            .await
+            .unwrap()
+            .unwrap();
+        match committed {
+            BackendReply::Written {
+                seq,
+                tx_id: Some(tx_id),
+                ..
+            } => {
+                assert!(seq > 0);
+                assert_eq!(tx_id.len(), 32);
+                assert_ne!(tx_id, insert_tx_id);
+            }
+            other => panic!("expected Written with tx_id, got {other:?}"),
+        }
+
         bridge.close_async().await.unwrap();
         store.close().unwrap();
     }

@@ -423,6 +423,7 @@ pub struct JazzCoreBackendResult {
     pub relation: Option<bool>,
     pub row_id: Option<Buffer>,
     pub seq: Option<f64>,
+    pub tx_id: Option<String>,
     pub snapshot: Option<Buffer>,
     pub explained_clauses: Option<u32>,
     pub explained_rows: Option<Vec<crate::ExplainedReadRow>>,
@@ -439,6 +440,7 @@ impl JazzCoreBackendResult {
             relation: None,
             row_id: None,
             seq: None,
+            tx_id: None,
             snapshot: None,
             explained_clauses: None,
             explained_rows: None,
@@ -454,9 +456,10 @@ impl JazzCoreBackendResult {
                 relation: Some(relation),
                 ..Self::empty()
             },
-            Ok(BackendReply::Written { row, seq }) => Self {
+            Ok(BackendReply::Written { row, seq, tx_id }) => Self {
                 row_id: Some(row.to_vec().into()),
                 seq: Some(seq as f64),
+                tx_id,
                 ..Self::empty()
             },
             Ok(BackendReply::Snapshot { snapshot }) => Self {

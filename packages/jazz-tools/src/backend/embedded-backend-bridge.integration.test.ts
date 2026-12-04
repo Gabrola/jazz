@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PersistedWriteRejectedError } from "../runtime/client.js";
 import { testApp, testPermissions } from "../testing/index.js";
 import {
   acceptDeviceAccounts,
@@ -365,5 +366,113 @@ describe("embedded direct backend bridge (memory & sqlite)", () => {
     const byId = new Map(body.rows.map((entry) => [entry.row.id, entry]));
     expect(byId.get(aliceRow.id)).toMatchObject({ allowed: true, by: [0] });
     expect(byId.get(bobRow.id)).toMatchObject({ allowed: false, by: [] });
+  });
+
+  it("matches history.$transactionId on standalone and transactional writes and rejects denied tx writes with permission_denied", async () => {
+    const app = testApp({
+      tables: {
+        notes: {
+          columns: {
+            owner: "uuid",
+            editableByGuest: "boolean",
+            body: "string",
+          },
+        },
+      },
+    });
+    const permissions = {
+      format: 1,
+      tables: {
+        notes: {
+          read: "true",
+          insert: "owner = session.user",
+          update: "owner = session.user or editableByGuest = true",
+        },
+      },
+    };
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate(request) {
+        const userId = request.headers.get("x-user");
+        return userId ? { userId, expiresAt: Math.floor(Date.now() / 1000) + 3600 } : null;
+      },
+    }).ready();
+    cleanups.push(() => jazz.close());
+
+    const aliceId = await jazz.createAccountFor("alice");
+    await jazz.createAccountFor("bob");
+    const asAlice = await jazz.forReqUser(
+      new Request("http://app/x", { headers: { "x-user": "alice" } }),
+    );
+    const asBob = await jazz.forReqUser(
+      new Request("http://app/x", { headers: { "x-user": "bob" } }),
+    );
+
+    // 1. Standalone insert txId matches history.$transactionId.
+    const insertHandle = asAlice.insert(app.notes, {
+      owner: aliceId,
+      editableByGuest: false,
+      body: "v1",
+    });
+    const note = await insertHandle.wait({ tier: "global" });
+    const insertTxId = await insertHandle.txId;
+    expect(insertTxId).toMatch(/^[0-9a-f]{32}$/);
+
+    // 2. Mergeable transaction txId matches history.$transactionId.
+    const txResult = await asAlice.transaction((tx) => {
+      tx.update(app.notes, note.id, { body: "v2" });
+    });
+    await txResult.wait({ tier: "global" });
+    const txCommitId = await txResult.txId;
+    expect(txCommitId).toMatch(/^[0-9a-f]{32}$/);
+    expect(txCommitId).not.toBe(insertTxId);
+
+    // 3. Serializable transaction txId matches history.$transactionId.
+    const serResult = await asAlice.serializableTransaction(async (tx) => {
+      const current = await tx.one(app.notes.where({ id: note.id }));
+      expect(current?.body).toBe("v2");
+      tx.update(app.notes, note.id, { body: "v3" });
+    });
+    await serResult.wait();
+    const serCommitId = await serResult.txId;
+    expect(serCommitId).toMatch(/^[0-9a-f]{32}$/);
+
+    const history = await jazz.db.all(app.$history.notes.where({ id: note.id }));
+    const historyVersions = new Set(history.map((entry) => entry.$transactionId));
+    expect(historyVersions).toEqual(new Set([insertTxId, txCommitId, serCommitId]));
+
+    // 4. Denied update inside serializableTransaction rejects with PersistedWriteRejectedError(permission_denied).
+    const deniedSer = await asBob
+      .serializableTransaction(async (tx) => {
+        const current = await tx.one(app.notes.where({ id: note.id }));
+        expect(current?.body).toBe("v3");
+        tx.update(app.notes, note.id, { body: "unauthorized" });
+      })
+      .then((res) => res.wait())
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(deniedSer).toBeInstanceOf(PersistedWriteRejectedError);
+    expect(deniedSer).toMatchObject({ code: "permission_denied" });
+
+    // 5. Denied insert inside mergeable transaction rejects with PersistedWriteRejectedError(permission_denied).
+    const deniedMerge = await asBob
+      .transaction((tx) => {
+        tx.insert(app.notes, { owner: aliceId, editableByGuest: false, body: "forged" });
+      })
+      .then((res) => res.wait({ tier: "global" }))
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(deniedMerge).toBeInstanceOf(PersistedWriteRejectedError);
+    expect(deniedMerge).toMatchObject({ code: "permission_denied" });
+
+    // Verify neither denied write mutated the stored row.
+    const after = await jazz.db.all(app.notes);
+    expect(after.map((r) => r.body)).toEqual(["v3"]);
   });
 });

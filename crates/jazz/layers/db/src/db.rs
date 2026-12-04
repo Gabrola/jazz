@@ -2729,6 +2729,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .map(GlobalPhysicalColumnId))
     }
 
+    /// Public [`jazz_model::model::transaction::TransactionId`] of a commit
+    /// authored directly by this database at sequence number `seq` (from
+    /// [`WriteHandle::mergeable_tx_id`] or [`TxReceipt`]).
+    ///
+    /// Matches the `$transactionId` value emitted by `history.<table>` queries
+    /// for commits authored on this database.
+    pub fn committed_transaction_id(
+        &self,
+        seq: u64,
+    ) -> jazz_model::model::transaction::TransactionId {
+        jazz_model::model::transaction::TransactionId::from_committed_tx(crate::tx::TxId::new(
+            jazz_types::time::TxTime(seq),
+            self.inner.identity.node,
+        ))
+    }
+
     async fn stored_identity(
         &self,
         table: &str,
