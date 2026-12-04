@@ -14,6 +14,7 @@ import {
   sqlite,
   type Jazz,
 } from "./index.js";
+import { generateMonotonicUuidv7 } from "./embedded-backend-runtime.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -475,4 +476,74 @@ describe("embedded direct backend bridge (memory & sqlite)", () => {
     const after = await jazz.db.all(app.notes);
     expect(after.map((r) => r.body)).toEqual(["v3"]);
   });
+
+  it("mints strictly monotonic RFC 9562 UUIDv7s across same-ms bursts, rollovers, and clock steps", () => {
+    const format = (b: Uint8Array) =>
+      Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    const baseMs = Date.now();
+    let prev = "";
+    // 5,000 IDs at a frozen timestamp exercises both same-ms increment and >4096 rollover carry.
+    for (let i = 0; i < 5_000; i += 1) {
+      const bytes = generateMonotonicUuidv7(baseMs);
+      expect(bytes[6]! >>> 4).toBe(7);
+      expect(bytes[8]! >>> 6).toBe(2);
+      const hex = format(bytes);
+      if (prev) expect(hex > prev).toBe(true);
+      prev = hex;
+    }
+    // Clock step backwards must remain strictly monotonic.
+    const afterStepBack = format(generateMonotonicUuidv7(baseMs - 5_000));
+    expect(afterStepBack > prev).toBe(true);
+  });
+
+  it.each(["memory", "sqlite"] as const)(
+    "preserves insertion order for unordered reads of same-transaction inserts on %s",
+    async (kind) => {
+      const app = testApp({
+        tables: {
+          asks: {
+            columns: {
+              groupKey: "string",
+              label: "string",
+            },
+            indexes: ["groupKey"],
+          },
+        },
+      });
+      const permissions = {
+        format: 1,
+        tables: {
+          asks: {
+            read: "true",
+            insert: "true",
+            update: "true",
+            delete: "true",
+          },
+        },
+      };
+      const dir =
+        kind === "sqlite" ? await mkdtemp(join(tmpdir(), "jazz-uuidv7-order-")) : undefined;
+      if (dir) cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      const jazz = await createJazz({
+        app,
+        permissions,
+        store: dir ? sqlite({ path: join(dir, "store"), blobs: files() }) : memory(),
+      }).ready();
+      cleanups.push(() => jazz.close());
+
+      for (let i = 0; i < 30; i += 1) {
+        const groupKey = `g-${i}`;
+        let firstId = "";
+        let secondId = "";
+        const res = await jazz.db.transaction((tx) => {
+          firstId = tx.insert(app.asks, { groupKey, label: "first" }).id;
+          secondId = tx.insert(app.asks, { groupKey, label: "second" }).id;
+        });
+        await res.wait({ tier: "global" });
+        expect(firstId < secondId).toBe(true);
+        const rows = await jazz.db.all(app.asks.where({ groupKey }));
+        expect(rows.map((r) => r.label)).toEqual(["first", "second"]);
+      }
+    },
+  );
 });

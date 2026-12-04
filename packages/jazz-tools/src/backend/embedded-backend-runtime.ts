@@ -154,18 +154,48 @@ function encodeJsonWithBytes(value: unknown): string {
   );
 }
 
-function uuidv7(): Uint8Array {
+let lastUuidv7Ms = -1;
+let lastUuidv7Seq = 0;
+
+/**
+ * RFC 9562 §6.2 monotonic UUIDv7 (Method 1: 12-bit `rand_a` counter).
+ *
+ * Matches Rust's `uuid::Uuid::now_v7()` so rapid same-millisecond inserts
+ * (including multiple inserts in a single transaction) receive strictly
+ * increasing UUIDs and preserve insertion order under Jazz's default
+ * `ORDER BY id ASC`.
+ *
+ * @internal
+ */
+export function generateMonotonicUuidv7(now: number = Date.now()): Uint8Array {
   const bytes = runtimeRandomBytes(16);
-  const now = Date.now();
-  bytes[0] = Math.floor(now / 2 ** 40) & 0xff;
-  bytes[1] = Math.floor(now / 2 ** 32) & 0xff;
-  bytes[2] = Math.floor(now / 2 ** 24) & 0xff;
-  bytes[3] = Math.floor(now / 2 ** 16) & 0xff;
-  bytes[4] = Math.floor(now / 2 ** 8) & 0xff;
-  bytes[5] = now & 0xff;
-  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  if (now > lastUuidv7Ms) {
+    lastUuidv7Ms = now;
+    // Seed from the lower 11 random bits so at least 2,048 IDs fit in the same
+    // millisecond before carrying into `lastUuidv7Ms + 1`.
+    lastUuidv7Seq = ((bytes[6]! & 0x07) << 8) | bytes[7]!;
+  } else {
+    lastUuidv7Seq += 1;
+    if (lastUuidv7Seq > 0x0fff) {
+      lastUuidv7Ms += 1;
+      lastUuidv7Seq = 0;
+    }
+  }
+  const ts = lastUuidv7Ms;
+  bytes[0] = Math.floor(ts / 2 ** 40) & 0xff;
+  bytes[1] = Math.floor(ts / 2 ** 32) & 0xff;
+  bytes[2] = Math.floor(ts / 2 ** 24) & 0xff;
+  bytes[3] = Math.floor(ts / 2 ** 16) & 0xff;
+  bytes[4] = Math.floor(ts / 2 ** 8) & 0xff;
+  bytes[5] = ts & 0xff;
+  bytes[6] = 0x70 | ((lastUuidv7Seq >>> 8) & 0x0f);
+  bytes[7] = lastUuidv7Seq & 0xff;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   return bytes;
+}
+
+function uuidv7(): Uint8Array {
+  return generateMonotonicUuidv7();
 }
 
 function checkReply(
