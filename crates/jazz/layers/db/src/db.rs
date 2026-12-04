@@ -38,7 +38,7 @@ use crate::tools::{CmpOp, PolicyExpr};
 mod fanout;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use crate::compile::set_hoist_pinned_policies;
+pub use crate::compile::{set_fold_policy_constants, set_hoist_pinned_policies};
 pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
@@ -7810,11 +7810,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         self.policy_condition_in(schema, namespace, None, |ctx| {
                             ctx.operation_policy(table, operation, "a", &session)
                         })?;
+                    let constant = if params.is_empty() && condition == "1" {
+                        Some(true)
+                    } else if params.is_empty() && condition == "0" {
+                        Some(false)
+                    } else {
+                        None
+                    };
                     let plan = Rc::new(CheckPlan {
                         claims: claims.cloned(),
                         epoch,
                         sql: policy_check_sql(table, &condition, params.len()),
-                        constant: condition == "1" && params.is_empty(),
+                        constant,
                         params,
                     });
                     self.check_plans.borrow_mut().put(plan_key, plan.clone());
@@ -7822,7 +7829,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
         };
-        if existing && plan.constant {
+        if plan.constant == Some(false) {
+            return Ok(false);
+        }
+        if existing && plan.constant == Some(true) {
             debug_assert!(
                 self.row_at(table, row, key).await?,
                 "check_in_existing on a row {row:?} of {} that is not there",
@@ -14894,8 +14904,9 @@ struct CheckPlan {
     sql: String,
     /// The parameters before the row and branch ones.
     params: Vec<Sql>,
-    /// The policy compiled to `1`: any existing row passes.
-    constant: bool,
+    /// `Some(true)` when the policy compiled to `1` (any existing row passes),
+    /// `Some(false)` when it compiled to `0` (no row passes).
+    constant: Option<bool>,
 }
 
 /// What a kept policy check was compiled for. The version, bundle, naming
@@ -15286,7 +15297,7 @@ mod check_plan_tests {
             epoch,
             sql: role.to_owned(),
             params: Vec::new(),
-            constant: false,
+            constant: None,
         })
     }
 

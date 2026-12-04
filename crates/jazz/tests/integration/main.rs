@@ -177,6 +177,8 @@ mod permission_advice;
 mod policy_check_plans;
 #[path = "../policy_claim_coercion.rs"]
 mod policy_claim_coercion;
+#[path = "../policy_folding_and_hoisting.rs"]
+mod policy_folding_and_hoisting;
 #[path = "../policy_support_rows.rs"]
 mod policy_support_rows;
 #[path = "../pre_sync_writes.rs"]
