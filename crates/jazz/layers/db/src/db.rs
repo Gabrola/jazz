@@ -2227,6 +2227,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             };
             let mut added_defaults: HashMap<(String, String), String> = HashMap::new();
             physical.union_plan(&schema, &mut added_defaults)?;
+            // A real first deployment already writes catalogue rows in this
+            // transaction: cover `commit_seq.v1` here (with zero empty-table
+            // scans and no separate durable commit on the first write), while
+            // leaving an empty `Default::default()` change uncovered.
+            covered_in_batch = !change.put.is_empty();
             crate::catalogue::put(&conn, &change.put).await?;
             names.admit(&conn, &schema).await?;
             admitted.push((version, config.schema.clone()));
