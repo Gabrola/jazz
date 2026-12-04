@@ -40,7 +40,7 @@ pub(super) enum Job {
         CatalogueChange,
         Option<jazz::catalogue::BundleId>,
         crate::portable::deployment::KeptValues,
-        JobReply<(usize, Result<(), CatalogueApplyError>)>,
+        JobReply<(usize, Result<CatalogueRows, CatalogueApplyError>)>,
     ),
     Reload(JobReply<()>),
     Encrypts(JobReply<bool>),
@@ -123,7 +123,9 @@ impl Job {
                 let _ = reply.send(Ok(owner.db.current_schema()));
             }
             Self::ApplyCatalogue(change, supersedes, kept, reply) => {
-                let _ = reply.send(Ok(owner.apply_catalogue_keeping(change, supersedes, &kept)));
+                let _ = reply.send(Ok(
+                    owner.apply_catalogue_keeping_rows(change, supersedes, &kept)
+                ));
             }
             Self::Reload(reply) => {
                 let _ = reply.send(owner.reload_catalogue());
@@ -255,7 +257,8 @@ pub(super) struct Runtime {
 pub(super) struct Start {
     pub(super) runtime: Runtime,
     pub(super) initial: Option<InitialCatalogue>,
-    pub(super) reply: std_mpsc::Sender<Result<(), CatalogueApplyError>>,
+    pub(super) preloaded_rows: Option<CatalogueRows>,
+    pub(super) reply: std_mpsc::Sender<Result<CatalogueRows, CatalogueApplyError>>,
 }
 
 /// Sendable handle for the thread that owns one app's store file: its host
@@ -882,16 +885,42 @@ impl AppStore {
         self.start(schema, role, any_stored_catalogue, false)
     }
 
+    /// Read the catalogue on the store's own writer thread so startup warms
+    /// only the writer's SQLite schema cache instead of parsing `sqlite_master`
+    /// twice across both `HostReader` and `StoreFile`.
+    pub(crate) fn read_catalogue_on_store(&self) -> Result<CatalogueRows, String> {
+        let (reply, answer) = std_mpsc::sync_channel(1);
+        let host = HostSender {
+            host: self.inner.host.clone(),
+            wake: self.sender()?,
+        };
+        host.send(Box::new(move |tables| {
+            let _ = reply.send(block_on(tables.catalogue()).map_err(|error| error.to_string()));
+        }))?;
+        answer
+            .recv()
+            .map_err(|_| "server store closed before answering".to_owned())?
+    }
+
     /// Open the runtime on this store from its stored catalogue, compiling
     /// `fallback` lazily only if the store holds neither a current revision nor
     /// an admitted genesis schema.
-    pub(crate) fn start_stored_runtime(
+    pub(crate) fn start_stored_runtime_with_rows(
         &self,
         fallback: jazz::tools::public_schema::Schema,
         role: NodeRole,
+        preloaded_rows: Option<CatalogueRows>,
     ) -> Result<ServerRuntimeHandle, String> {
-        self.start_with_catalogue(OpeningSchema::Fallback(fallback), role, true, false, None)
-            .map_err(String::from)
+        self.start_with_catalogue(
+            OpeningSchema::Fallback(fallback),
+            role,
+            true,
+            false,
+            None,
+            preloaded_rows,
+        )
+        .map(|(handle, _)| handle)
+        .map_err(String::from)
     }
 
     pub(super) fn start(
@@ -907,22 +936,36 @@ impl AppStore {
             any_stored_catalogue,
             owns_store,
             None,
+            None,
         )
+        .map(|(handle, _)| handle)
         .map_err(String::from)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_deployment(
         &self,
         schema: JazzSchema,
         change: CatalogueChange,
         kept: crate::portable::deployment::KeptValues,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
+        self.start_deployment_with_rows(schema, change, kept)
+            .map(|(handle, _)| handle)
+    }
+
+    pub(crate) fn start_deployment_with_rows(
+        &self,
+        schema: JazzSchema,
+        change: CatalogueChange,
+        kept: crate::portable::deployment::KeptValues,
+    ) -> Result<(ServerRuntimeHandle, CatalogueRows), CatalogueApplyError> {
         self.start_with_catalogue(
             OpeningSchema::Compiled(schema),
             NodeRole::Core,
             true,
             false,
             Some((change, kept)),
+            None,
         )
     }
 
@@ -933,7 +976,8 @@ impl AppStore {
         any_stored_catalogue: bool,
         owns_store: bool,
         initial: Option<InitialCatalogue>,
-    ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
+        preloaded_rows: Option<CatalogueRows>,
+    ) -> Result<(ServerRuntimeHandle, CatalogueRows), CatalogueApplyError> {
         if role == NodeRole::Relay {
             return Err("relay nodes are not supported yet on SQLite"
                 .to_owned()
@@ -946,22 +990,26 @@ impl AppStore {
                 any_stored_catalogue,
             },
             initial,
+            preloaded_rows,
             reply,
         }))?;
-        started
+        let rows = started
             .recv()
             .map_err(|_| "server store thread exited before the runtime started".to_owned())??;
         let (activity, _) = watch::channel(0_u64);
-        Ok(ServerRuntimeHandle {
-            inner: Arc::new(Inner {
-                store: self.clone(),
-                owns_store,
-                activity,
-                next_session: AtomicU64::new(1),
-                edges: Mutex::new(HashMap::new()),
-                thin_ingress: Arc::new(tokio::sync::Semaphore::new(THIN_INGRESS_SERVER_BUDGET)),
-            }),
-        })
+        Ok((
+            ServerRuntimeHandle {
+                inner: Arc::new(Inner {
+                    store: self.clone(),
+                    owns_store,
+                    activity,
+                    next_session: AtomicU64::new(1),
+                    edges: Mutex::new(HashMap::new()),
+                    thin_ingress: Arc::new(tokio::sync::Semaphore::new(THIN_INGRESS_SERVER_BUDGET)),
+                }),
+            },
+            rows,
+        ))
     }
 
     /// Stop the runtime and wait for it; the host tables stay available.
@@ -1157,7 +1205,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             while let Some(item) = next.take() {
                 self.host_work(deadline);
                 let Some(item_needs_tick) = self.handle(item) else {
-                    self.stop();
+                    self.close_owner();
                     return;
                 };
                 tick |= item_needs_tick;
@@ -1174,7 +1222,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 self.ticks.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.stop();
+        self.close_owner();
     }
 
     pub(super) fn owner(&self) -> Option<&Owner<C>> {
@@ -1235,7 +1283,9 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     State::Running(_) => {
                         Err("the server runtime is already running".to_owned().into())
                     }
-                    State::Idle(_) => self.open_runtime(start.runtime, start.initial),
+                    State::Idle(_) => {
+                        self.open_runtime(start.runtime, start.initial, start.preloaded_rows)
+                    }
                 };
                 let _ = start.reply.send(started);
                 Some(true)
@@ -1256,7 +1306,8 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
         &mut self,
         runtime: Runtime,
         initial: Option<InitialCatalogue>,
-    ) -> Result<(), CatalogueApplyError> {
+        preloaded_rows: Option<CatalogueRows>,
+    ) -> Result<CatalogueRows, CatalogueApplyError> {
         let file = match std::mem::replace(&mut self.state, State::Idle(Err(String::new()))) {
             State::Idle(file) => file,
             State::Running(owner) => {
@@ -1266,6 +1317,9 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
         };
         let opened = file.map_err(CatalogueApplyError::from).and_then(|file| {
             catch_unwind(AssertUnwindSafe(|| {
+                // `AppStore::open_provider` already verified `open_reader()`
+                // succeeded before returning the store handle, so avoid
+                // opening and closing a throwaway SQLite connection here.
                 Owner::open(
                     runtime.schema.clone(),
                     file,
@@ -1273,8 +1327,9 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     self.wake.clone(),
                     runtime.any_stored_catalogue,
                     self.app.lock().ok().and_then(|app| app.clone()),
-                    self.provider.open_reader().is_ok(),
+                    true,
                     initial,
+                    preloaded_rows,
                 )
             }))
             .unwrap_or_else(|panic| {
@@ -1282,7 +1337,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             })
         });
         match opened {
-            Ok(owner) => {
+            Ok((owner, rows)) => {
                 self.held.publish(Some(owner.db.held_rows()));
                 self.state = State::Running(owner);
                 self.started = Some(runtime);
@@ -1290,7 +1345,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 if let Ok(mut fault) = self.fault.lock() {
                     *fault = None;
                 }
-                Ok(())
+                Ok(rows)
             }
             Err(error) => {
                 self.state = State::Idle(self.provider.open_writer());
@@ -1333,7 +1388,9 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     .is_none_or(|restarted| restarted.elapsed() >= RESTART_INTERVAL) =>
             {
                 self.restarted = Some(Instant::now());
-                self.open_runtime(runtime, None).map_err(String::from)
+                self.open_runtime(runtime, None, None)
+                    .map(|_| ())
+                    .map_err(String::from)
             }
             _ => Err("it failed again within a minute of restarting".to_owned()),
         };
@@ -1352,17 +1409,25 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
     /// Stop the runtime, if one is running: close its sessions and reopen
     /// the file for the host tables.
     pub(super) fn stop(&mut self) {
+        if self.close_owner() {
+            self.state = State::Idle(self.provider.open_writer());
+        }
+    }
+
+    /// Close the running runtime without reopening the writer connection
+    /// (used when the store thread itself is shutting down).
+    pub(super) fn close_owner(&mut self) -> bool {
         let State::Running(owner) =
             std::mem::replace(&mut self.state, State::Idle(Err(String::new())))
         else {
-            return;
+            return false;
         };
         self.started = None;
         self.held.publish(None);
-        // A runtime that panicked may panic again on its way down; the file
-        // is reopened either way.
+        // A runtime that panicked may panic again on its way down; callers
+        // that keep the store alive reopen the writer after this returns.
         let _ = catch_unwind(AssertUnwindSafe(move || owner.close()));
-        self.state = State::Idle(self.provider.open_writer());
+        true
     }
 }
 
@@ -1997,6 +2062,11 @@ impl ServerRuntimeHandle {
 
     /// [`Self::apply_catalogue`] that also keeps `kept` host-table values
     /// (table, key, value) in the same transaction: a key holding a different
+    /// Whether this runtime runs on `store`.
+    pub(crate) fn same_store(&self, store: &AppStore) -> bool {
+        Arc::ptr_eq(&self.inner.store.inner, &store.inner)
+    }
+
     /// value fails the whole change ([`Db::apply_catalogue_checked`]).
     pub async fn apply_catalogue_keeping(
         &self,
@@ -2004,6 +2074,17 @@ impl ServerRuntimeHandle {
         supersedes: Option<jazz::catalogue::BundleId>,
         kept: crate::portable::deployment::KeptValues,
     ) -> Result<(), CatalogueApplyError> {
+        self.apply_catalogue_keeping_with_rows(change, supersedes, kept)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn apply_catalogue_keeping_with_rows(
+        &self,
+        change: CatalogueChange,
+        supersedes: Option<jazz::catalogue::BundleId>,
+        kept: crate::portable::deployment::KeptValues,
+    ) -> Result<CatalogueRows, CatalogueApplyError> {
         let (ended, result) = self
             .request(|reply| Job::ApplyCatalogue(change, supersedes, kept, reply))
             .await

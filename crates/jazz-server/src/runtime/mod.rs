@@ -1182,21 +1182,32 @@ impl Catalogue {
             JazzSchema::new(schema).map_err(|error| format!("catalogue schema: {error}"))
         };
         let mut catalogue = Self::default();
+        let mut versions_by_hash = HashMap::with_capacity(rows.schemas.len());
         for schema in &rows.schemas {
             if let Some(version) = schema.version {
                 catalogue.schemas.insert(version, compile(&schema.schema)?);
                 #[cfg(feature = "native")]
                 catalogue.hash_to_version.insert(schema.hash, version);
+                versions_by_hash.insert(schema.hash, version);
             }
         }
+        let mut version_of =
+            |schema: &jazz::catalogue::CatalogueSchema| -> Result<SchemaVersionId, String> {
+                if let Some(&version) = versions_by_hash.get(&schema.hash) {
+                    return Ok(version);
+                }
+                let version = compile(&schema.schema)?.version_id();
+                versions_by_hash.insert(schema.hash, version);
+                Ok(version)
+            };
         for lens in &rows.lenses {
             let (Some(source), Some(target)) =
                 (rows.schema(&lens.source), rows.schema(&lens.target))
             else {
                 continue;
             };
-            let target_version = compile(&target.schema)?.version_id();
-            if compile(&source.schema)?.version_id() == target_version
+            let target_version = version_of(target)?;
+            if version_of(source)? == target_version
                 || !catalogue.schemas.contains_key(&target_version)
             {
                 continue;
@@ -1364,7 +1375,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         registry_available: bool,
         initial: Option<InitialCatalogue>,
-    ) -> Result<Self, CatalogueApplyError> {
+        preloaded_rows: Option<CatalogueRows>,
+    ) -> Result<(Self, CatalogueRows), CatalogueApplyError> {
         const REGISTRY_REQUIRED: &str = "this app encrypts columns, which needs the account registry \
             of an app's store: open the store for an app (`set_app`) with its host tables";
         if (!registry_available || app.is_none())
@@ -1382,13 +1394,14 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             }
             _ => None,
         };
-        let mut owner = Self::open_on(
+        let (mut owner, rows) = Self::open_on(
             schema,
             file,
             any_stored_catalogue,
             app,
             initial,
             false,
+            preloaded_rows,
             |config| match &chunk_store {
                 Some(choice) if choice.network => config
                     .with_chunk_store(Arc::clone(&choice.store))
@@ -1413,7 +1426,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         if owner.registry_missing() {
             return Err(CatalogueApplyError::Rejected(REGISTRY_REQUIRED.to_owned()));
         }
-        Ok(owner)
+        Ok((owner, rows))
     }
 
     /// Open the runtime on `file`, whatever hosts it. A reopened store
@@ -1426,6 +1439,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// registry's tables are made in `initial`'s transaction, for a host
     /// whose registry lives in this store: the deployment and the registry
     /// commit together or not at all.
+    #[allow(clippy::too_many_arguments)]
     fn open_on(
         schema: OpeningSchema,
         file: StoreFile<C>,
@@ -1433,10 +1447,15 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         initial: Option<InitialCatalogue>,
         registry_tables: bool,
+        preloaded_rows: Option<CatalogueRows>,
         configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
-    ) -> Result<Self, CatalogueApplyError> {
-        let rows =
-            block_on(file.catalogue()).map_err(|error| format!("read catalogue: {error}"))?;
+    ) -> Result<(Self, CatalogueRows), CatalogueApplyError> {
+        let rows = match preloaded_rows {
+            Some(rows) => rows,
+            None => {
+                block_on(file.catalogue()).map_err(|error| format!("read catalogue: {error}"))?
+            }
+        };
         let stored = any_stored_catalogue
             || match &schema {
                 OpeningSchema::Compiled(compiled) => rows
@@ -1456,14 +1475,25 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         };
         // Every activation records a revision: without one, the store's
         // genesis is current.
-        let current = match (head, rows.genesis().filter(|_| any_stored_catalogue)) {
-            (Some(head), _) => with_permissions(
-                &compile(&head.schema)?,
-                &head.permissions.clone().into_iter().collect(),
-            )?,
-            (None, Some(genesis)) => compile(&genesis.hash)?,
-            (None, None) => schema.into_compiled()?,
+        let (current, opening_hash) = match (head, rows.genesis().filter(|_| any_stored_catalogue))
+        {
+            (Some(head), _) => (
+                with_permissions(
+                    &compile(&head.schema)?,
+                    &head.permissions.clone().into_iter().collect(),
+                )?,
+                Some(head.schema),
+            ),
+            (None, Some(genesis)) => (compile(&genesis.hash)?, Some(genesis.hash)),
+            (None, None) => (schema.into_compiled()?, None),
         };
+        let current_version = current.version_id();
+        let catalogue_unchanged = initial.is_none()
+            && opening_hash.is_some_and(|hash| {
+                rows.schemas
+                    .iter()
+                    .any(|entry| entry.hash == hash && entry.version == Some(current_version))
+            });
         let config = configure(config(current));
         let db = match initial {
             Some((change, kept)) => block_on(Db::open_file_with_catalogue_checked(
@@ -1486,26 +1516,33 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         db.require_session_pins();
         db.track_closed_subscribers();
         db.set_slow_query_threshold(slow_query_threshold());
-        let catalogue =
-            Catalogue::load(&block_on(db.catalogue()).map_err(|error| error.to_string())?)?;
-        Ok(Self {
-            db,
-            sessions: HashMap::new(),
-            thin: HashMap::new(),
-            #[cfg(feature = "native")]
-            backend_bridges: HashMap::new(),
-            limits: egress_limits(),
-            sheds: EgressSheds::default(),
-            slice: Rc::default(),
-            catalogue,
-            app,
-            registry_installed: false,
-            #[cfg(feature = "native")]
-            chunk_io: None,
-            reconnects: ReconnectPacer::default(),
-            #[cfg(all(test, feature = "native"))]
-            fail_next_reload: false,
-        })
+        let rows = if catalogue_unchanged {
+            rows
+        } else {
+            block_on(db.catalogue()).map_err(|error| error.to_string())?
+        };
+        let catalogue = Catalogue::load(&rows)?;
+        Ok((
+            Self {
+                db,
+                sessions: HashMap::new(),
+                thin: HashMap::new(),
+                #[cfg(feature = "native")]
+                backend_bridges: HashMap::new(),
+                limits: egress_limits(),
+                sheds: EgressSheds::default(),
+                slice: Rc::default(),
+                catalogue,
+                app,
+                registry_installed: false,
+                #[cfg(feature = "native")]
+                chunk_io: None,
+                reconnects: ReconnectPacer::default(),
+                #[cfg(all(test, feature = "native"))]
+                fail_next_reload: false,
+            },
+            rows,
+        ))
     }
 
     /// Install the account registry the checks beside the E2EE account
@@ -1543,10 +1580,14 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             .admits_table(jazz::tools::deployment::artifact::system_tables::MEMBERS)
     }
 
+    fn reload_catalogue_rows(&mut self) -> Result<CatalogueRows, String> {
+        let rows = block_on(self.db.catalogue()).map_err(|error| error.to_string())?;
+        self.catalogue = Catalogue::load(&rows)?;
+        Ok(rows)
+    }
+
     fn reload_catalogue(&mut self) -> Result<(), String> {
-        self.catalogue =
-            Catalogue::load(&block_on(self.db.catalogue()).map_err(|error| error.to_string())?)?;
-        Ok(())
+        self.reload_catalogue_rows().map(|_| ())
     }
 
     /// Apply `change` to the store's catalogue in one transaction, keeping
@@ -1562,6 +1603,16 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         supersedes: Option<jazz::catalogue::BundleId>,
         kept: &[crate::portable::deployment::KeptValue],
     ) -> (usize, Result<(), CatalogueApplyError>) {
+        let (ended, result) = self.apply_catalogue_keeping_rows(change, supersedes, kept);
+        (ended, result.map(|_| ()))
+    }
+
+    fn apply_catalogue_keeping_rows(
+        &mut self,
+        change: CatalogueChange,
+        supersedes: Option<jazz::catalogue::BundleId>,
+        kept: &[crate::portable::deployment::KeptValue],
+    ) -> (usize, Result<CatalogueRows, CatalogueApplyError>) {
         let mut ended = 0;
         let admits = !change.admit.is_empty();
         let result = (|| {
@@ -1608,9 +1659,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                     "injected catalogue reload failure".to_owned(),
                 ));
             }
-            self.reload_catalogue()
-                .map_err(CatalogueApplyError::Failed)?;
-            Ok(())
+            self.reload_catalogue_rows()
+                .map_err(CatalogueApplyError::Failed)
         })();
         (ended, result)
     }
@@ -4056,6 +4106,7 @@ mod tests {
             None,
             false,
             Some((change, Vec::new())),
+            None,
         );
         assert!(matches!(
             result,

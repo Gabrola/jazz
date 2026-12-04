@@ -126,14 +126,20 @@ pub(crate) async fn deploy_body(
             let change = deployment.catalogue_change(&stored)?;
             // Initialization and publication commit on the real store together.
             // Do not expose a runtime until that transaction has succeeded.
-            let started = store.start_deployment(genesis, change, kept_values);
-            if let Ok(runtime) = &started {
-                *state.core_server_shell.write().unwrap() = Some(runtime.clone());
-            }
-            let generation = state
-                .catalogue_store
-                .refresh()
-                .map_err(DeployError::internal)?;
+            let started = store.start_deployment_with_rows(genesis, change, kept_values);
+            let generation = match &started {
+                Ok((runtime, rows)) => {
+                    *state.core_server_shell.write().unwrap() = Some(runtime.clone());
+                    state
+                        .catalogue_store
+                        .refresh_from_rows(rows)
+                        .map_err(DeployError::internal)?
+                }
+                Err(_) => state
+                    .catalogue_store
+                    .refresh()
+                    .map_err(DeployError::internal)?,
+            };
             started?;
             state.mark_runtime_catalogue_synced(generation);
             return Ok(deployment.staged.response);
@@ -164,12 +170,18 @@ pub(crate) async fn deploy_body(
     #[cfg(any(test, feature = "test"))]
     state.deploy_hooks.before_apply().await;
     let applied = runtime
-        .apply_catalogue_keeping(change, new_bundle, kept_values)
+        .apply_catalogue_keeping_with_rows(change, new_bundle, kept_values)
         .await;
-    let generation = state
-        .catalogue_store
-        .refresh()
-        .map_err(DeployError::internal)?;
+    let generation = match &applied {
+        Ok(rows) => state
+            .catalogue_store
+            .refresh_from_rows(rows)
+            .map_err(DeployError::internal)?,
+        Err(_) => state
+            .catalogue_store
+            .refresh()
+            .map_err(DeployError::internal)?,
+    };
     applied?;
     state.mark_runtime_catalogue_synced(generation);
     Ok(deployment.staged.response)

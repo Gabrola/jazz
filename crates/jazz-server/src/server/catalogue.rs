@@ -120,12 +120,22 @@ impl StoredCatalogue {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         initial_schema: Option<Schema>,
         storage: CatalogueStorage,
     ) -> Result<Self, CatalogueError> {
-        let index = CatalogueIndex::from_rows(&storage.read()?, initial_schema.as_ref());
-        Ok(Self {
+        let rows = storage.read()?;
+        Ok(Self::from_rows(initial_schema, storage, &rows))
+    }
+
+    pub(crate) fn from_rows(
+        initial_schema: Option<Schema>,
+        storage: CatalogueStorage,
+        rows: &jazz::catalogue::CatalogueRows,
+    ) -> Self {
+        let index = CatalogueIndex::from_rows(rows, initial_schema.as_ref());
+        Self {
             initial_schema,
             index: Mutex::new(Arc::new(index)),
             generation: AtomicU64::new(1),
@@ -134,17 +144,18 @@ impl StoredCatalogue {
             #[cfg(test)]
             test_local_durability_tiers: Mutex::new(HashSet::new()),
             storage: Mutex::new(storage),
-        })
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_observability(
+    pub(crate) fn with_test_observability_from_rows(
         initial_schema: Option<Schema>,
         storage: CatalogueStorage,
+        rows: &jazz::catalogue::CatalogueRows,
         schema_branches: Vec<String>,
         local_durability_tiers: HashSet<DurabilityTier>,
-    ) -> Result<Self, CatalogueError> {
-        let store = Self::new(initial_schema, storage)?;
+    ) -> Self {
+        let store = Self::from_rows(initial_schema, storage, rows);
         *store
             .test_schema_branches
             .lock()
@@ -153,7 +164,7 @@ impl StoredCatalogue {
             .test_local_durability_tiers
             .lock()
             .expect("durability tiers lock") = local_durability_tiers;
-        Ok(store)
+        store
     }
 
     #[cfg(test)]
@@ -226,6 +237,19 @@ impl StoredCatalogue {
     pub(crate) fn refresh(&self) -> Result<u64, CatalogueError> {
         let storage = self.storage.lock().map_err(|_| CatalogueError::LockError)?;
         self.reindex(&storage)
+    }
+
+    /// Update the in-memory index directly from `rows` already read on the
+    /// store's writer thread after a committed deployment, avoiding a redundant
+    /// cold-connection `HostReader` catalogue read and `sqlite_master` parse.
+    pub(crate) fn refresh_from_rows(
+        &self,
+        rows: &jazz::catalogue::CatalogueRows,
+    ) -> Result<u64, CatalogueError> {
+        let _storage = self.storage.lock().map_err(|_| CatalogueError::LockError)?;
+        let index = CatalogueIndex::from_rows(rows, self.initial_schema.as_ref());
+        *self.index.lock().map_err(|_| CatalogueError::LockError)? = Arc::new(index);
+        Ok(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     fn reindex(&self, storage: &CatalogueStorage) -> Result<u64, CatalogueError> {
