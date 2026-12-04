@@ -1843,9 +1843,11 @@ impl<'a> Ctx<'a> {
                 let paged = array.limit.is_some() || array.offset > 0;
                 let source = self.source(child)?;
                 let source = if elements {
-                    format!("json_each({mark}) AS _p JOIN json_each(_p.value) AS r JOIN {source}")
+                    format!(
+                        "json_each({mark}) AS _p CROSS JOIN json_each(_p.value) AS r CROSS JOIN {source}"
+                    )
                 } else {
-                    format!("json_each({mark}) AS _p JOIN {source}")
+                    format!("json_each({mark}) AS _p CROSS JOIN {source}")
                 };
                 let mut cells = vec![
                     format!("{alias}.id"),
@@ -1863,14 +1865,18 @@ impl<'a> Ctx<'a> {
                     // child in a window instead reads all of each parent's
                     // children (a room's whole history for its newest
                     // message). The source is the stored table (see
-                    // `compile_children_batch`), one row per (id, branch),
-                    // so the outer read seeks the page back by those.
+                    // `compile_children_batch`), whose `rid INTEGER PRIMARY KEY`
+                    // uniquely identifies every `(id, _branch)` row. Seeking by
+                    // scalar `rid` avoids SQLite splitting a `(id, _branch)`
+                    // row-value `IN` after `ANALYZE` sees `id` is unique (which
+                    // would leave the tuple as a residual filter and re-run the
+                    // correlated subquery once per returned row).
                     let limit = self.bind(Sql::Integer(array.limit.map_or(-1, |l| l as i64)));
                     let offset = self.bind(Sql::Integer(array.offset as i64));
                     let page_source = self.source(child)?;
                     format!(
-                        "SELECT {} FROM {source} AS {alias} WHERE ({alias}.id, {alias}._branch) IN \
-                         (SELECT {alias}.id, {alias}._branch FROM {page_source} AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}) \
+                        "SELECT {} FROM {source} AS {alias} WHERE {alias}.rid IN \
+                         (SELECT {alias}.rid FROM {page_source} AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}) \
                          ORDER BY _p.key, {order}",
                         cells.join(", "),
                         and(&wheres),

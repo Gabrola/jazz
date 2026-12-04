@@ -791,6 +791,26 @@ const RECLAIM_NODES_PER_TICK: usize = 256;
 /// not complete is tried again ([`Store::claim_creator_step`]).
 const CREATOR_RETRY_MS: (i64, i64) = (1_000, 60_000);
 
+/// Committed row writes to a table before a tick first runs `ANALYZE` on it.
+const ANALYZE_INITIAL_WRITES: u64 = 256;
+
+/// Multiplier of a table's last analyzed row count (floored at
+/// [`ANALYZE_INITIAL_WRITES`]) before a tick re-analyzes it.
+const ANALYZE_GROWTH_FACTOR: u64 = 4;
+
+/// Maximum due tables analyzed in a single `Db::tick()` call so multi-table
+/// bulk seeds settle quickly while large schemas stay bounded per tick.
+const ANALYZE_TABLES_PER_TICK: usize = 4;
+
+/// Per-table write tracking for deferred `ANALYZE` maintenance.
+#[derive(Default)]
+struct AnalyzeTracker {
+    writes_since: HashMap<String, u64>,
+    rows_at_last: HashMap<String, u64>,
+    due: BTreeSet<String>,
+    skipped: HashSet<String>,
+}
+
 /// Leaves one tick may move to, or delete from, the chunk store.
 const CHUNK_STORE_NODES_PER_TICK: usize = 256;
 
@@ -2239,6 +2259,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 creator_stale: Cell::new(true),
                 creator_failures: Cell::new(0),
                 creator_retry_at: Cell::new(None),
+                analyze: RefCell::default(),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2879,8 +2900,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         {
             let _operation = self.write_operation().await;
             let inner = self.inner.without_overlay();
-            if claimed || inner.claim_creator_step() {
-                inner.build_next_creator_index().await;
+            let built_index = if claimed || inner.claim_creator_step() {
+                inner.build_next_creator_index().await
+            } else {
+                false
+            };
+            if !built_index {
+                inner.analyze_due_tables().await;
             }
         }
         pumped
@@ -4196,6 +4222,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     async fn notify(&self) {
         let inner = self.inner.without_overlay();
         let changes = std::mem::take(&mut *inner.changed.borrow_mut());
+        inner.note_analyze_writes(&changes);
         if !inner.sessions.borrow().is_empty() {
             inner
                 .since_tick
@@ -4663,6 +4690,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let inner = self.inner.without_overlay();
                 inner.creator_stale.set(true);
                 inner.creator_armed.set(true);
+                inner.analyze.borrow_mut().skipped.clear();
                 Ok(())
             })
             .await;
@@ -4870,6 +4898,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // version's policies call for.
             inner.creator_stale.set(true);
             inner.creator_armed.set(true);
+            inner.analyze.borrow_mut().skipped.clear();
         }
         let inner = self.inner.without_overlay();
         inner.reset_everything().await;
@@ -5462,14 +5491,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// recomputes the missing set if that is stale. A failed recomputation
     /// is logged and leaves the claim's retry in place; once it succeeds
     /// the retry is cleared.
-    async fn build_next_creator_index(&self) {
+    async fn build_next_creator_index(&self) -> bool {
         if self.creator_stale.get() {
             if let Err(error) = self.refresh_creator_indexes().await {
                 tracing::warn!(
                     failures = self.creator_failures.get(),
                     "could not find which creator indexes are missing; retrying later: {error}"
                 );
-                return;
+                return false;
             }
             self.creator_stale.set(false);
         }
@@ -5481,7 +5510,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .first_key_value()
             .map(|(table, ddl)| (table.clone(), ddl.clone()))
         else {
-            return;
+            return false;
         };
         let conn = self.conn.clone();
         let built = conn
@@ -5499,7 +5528,169 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 table = %table,
                 "skipping the creator index of a table, which could not be built: {error}"
             );
+            false
+        } else {
+            self.analyze.borrow_mut().skipped.remove(&table);
+            true
         }
+    }
+
+    /// Record committed row writes for deferred per-table `ANALYZE` maintenance.
+    /// Runs purely in memory on committed writes (never on open or read-only
+    /// ticks), queuing a table once it crosses [`ANALYZE_INITIAL_WRITES`] or
+    /// [`ANALYZE_GROWTH_FACTOR`]× its last analyzed row count.
+    fn note_analyze_writes(&self, changes: &[(String, RowUuid, Vec<u8>)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut tracker = self.analyze.borrow_mut();
+        for (stored, _, _) in changes {
+            if tracker.skipped.contains(stored) {
+                continue;
+            }
+            let count = {
+                let entry = tracker.writes_since.entry(stored.clone()).or_default();
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            let threshold =
+                tracker
+                    .rows_at_last
+                    .get(stored)
+                    .map_or(ANALYZE_INITIAL_WRITES, |&rows| {
+                        rows.max(ANALYZE_INITIAL_WRITES)
+                            .saturating_mul(ANALYZE_GROWTH_FACTOR)
+                    });
+            if count >= threshold {
+                tracker.due.insert(stored.clone());
+            }
+        }
+    }
+
+    /// Run `ANALYZE "<table>"` on at most one written table per tick so SQLite's
+    /// `sqlite_stat1` reflects real index cardinalities (e.g. choosing a narrow
+    /// range index over a low-cardinality equality index). Never runs on open
+    /// or on a store with no writes since open; failures are logged and skipped
+    /// without failing the tick.
+    /// Run bounded `ANALYZE` on up to [`ANALYZE_TABLES_PER_TICK`] due tables.
+    async fn analyze_due_tables(&self) {
+        let mut analyzed_count = 0usize;
+        while analyzed_count < ANALYZE_TABLES_PER_TICK {
+            let Some(table) = self.analyze.borrow_mut().due.pop_first() else {
+                break;
+            };
+            if self.analyze_one_table(table).await {
+                analyzed_count += 1;
+            }
+        }
+    }
+
+    async fn analyze_one_table(&self, table: String) -> bool {
+        let writes = self
+            .analyze
+            .borrow()
+            .writes_since
+            .get(&table)
+            .copied()
+            .unwrap_or(0);
+        // Only tables with secondary indexes benefit from `sqlite_stat1`.
+        let has_secondary_index = self
+            .conn
+            .cached_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 \
+                 AND name LIKE '%__ix(%' LIMIT 1",
+                [table.clone()],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .optional();
+        match has_secondary_index {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let mut tracker = self.analyze.borrow_mut();
+                tracker.skipped.insert(table.clone());
+                tracker.writes_since.remove(&table);
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    table = %table,
+                    "skipping ANALYZE check for table: {error}"
+                );
+                self.analyze.borrow_mut().skipped.insert(table);
+                return false;
+            }
+        }
+        // On a reopened store, check existing `sqlite_stat1` lazily before
+        // paying for a re-analyze on small incremental writes.
+        let known_last = self.analyze.borrow().rows_at_last.get(&table).copied();
+        if known_last.is_none()
+            && let Some(stat_rows) = self.read_stat1_rows(&table).await
+        {
+            let mut tracker = self.analyze.borrow_mut();
+            tracker.rows_at_last.insert(table.clone(), stat_rows);
+            let threshold = stat_rows
+                .max(ANALYZE_INITIAL_WRITES)
+                .saturating_mul(ANALYZE_GROWTH_FACTOR);
+            if writes < threshold {
+                return false;
+            }
+        }
+        let sql = format!("ANALYZE {}", quote(&table));
+        let conn = self.conn.clone();
+        let analyzed = conn
+            .db_scope("jazz_analyze", async || {
+                execute_script(&self.conn, &sql).await
+            })
+            .await;
+        match analyzed {
+            Ok(()) => {
+                let stat_rows = self.read_stat1_rows(&table).await.unwrap_or(writes);
+                let mut tracker = self.analyze.borrow_mut();
+                tracker.rows_at_last.insert(table.clone(), stat_rows);
+                tracker.writes_since.insert(table, 0);
+                self.slow.borrow_mut().clear_plans();
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    table = %table,
+                    "skipping ANALYZE on a table, which could not be analyzed: {error}"
+                );
+                self.analyze.borrow_mut().skipped.insert(table);
+                false
+            }
+        }
+    }
+
+    async fn read_stat1_rows(&self, table: &str) -> Option<u64> {
+        let has_stat1 = self
+            .conn
+            .cached_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1' LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !has_stat1 {
+            return None;
+        }
+        let stat: Option<String> = self
+            .conn
+            .cached_row(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = ?1 LIMIT 1",
+                [table.to_owned()],
+                |r| r.get(0),
+            )
+            .await
+            .optional()
+            .ok()
+            .flatten();
+        stat.and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
     }
 
     async fn write_admission_steps(
@@ -6398,7 +6589,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // Cached statements keep counting across runs: start this one at 0.
         statement.reset_status(crate::storage::StatementStatus::FullscanStep);
         statement.reset_status(crate::storage::StatementStatus::Sort);
-        #[cfg(any(test, feature = "testing"))]
         statement.reset_status(crate::storage::StatementStatus::VmStep);
         let names: Arc<str> = Arc::from(table);
         let types: Arc<[ValueType]> = compiled
@@ -6533,11 +6723,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         drop(rows);
         run.scanned += statement.reset_status(crate::storage::StatementStatus::FullscanStep) as u64;
         run.sorted |= statement.reset_status(crate::storage::StatementStatus::Sort) > 0;
+        let vm_steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+        run.vm_steps += vm_steps;
         #[cfg(any(test, feature = "testing"))]
-        {
-            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
-            VM_STEPS.with(|cell| cell.set(cell.get() + steps));
-        }
+        VM_STEPS.with(|cell| cell.set(cell.get() + vm_steps));
         if let Some(error) = blocked {
             return Err(error);
         }
@@ -12015,6 +12204,9 @@ struct Store<
     /// not spin, and one that ticks on demand wakes when it is due.
     creator_failures: Cell<u32>,
     creator_retry_at: Cell<Option<i64>>,
+    /// Per-table write tracking for deferred `ANALYZE` maintenance on ticks
+    /// ([`Store::analyze_next_table`]).
+    analyze: RefCell<AnalyzeTracker>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests

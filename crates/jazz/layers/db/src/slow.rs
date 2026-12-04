@@ -22,6 +22,15 @@ pub const DEFAULT_SLOW_QUERY_THRESHOLD: Duration = Duration::from_millis(50);
 /// over fewer was slow for some other reason, and no index would help it.
 pub const INDEX_HINT_MIN_ROWS: u64 = 1_000;
 
+/// Fewest SQLite VM steps a slow index-search run must execute before its
+/// report blames a low-selectivity index.
+pub const LOW_SELECTIVITY_MIN_VM_STEPS: u64 = 25_000;
+
+/// Minimum ratio of SQLite VM steps per returned row before a slow index
+/// search is blamed for low selectivity (scanning many non-matching entries
+/// per returned row).
+pub const LOW_SELECTIVITY_STEPS_PER_ROW: u64 = 200;
+
 /// How often a host reports: each report sums a shape's slow runs since
 /// the last, so a hot slow query is one line per window.
 pub const REPORT_EVERY: Duration = Duration::from_secs(10);
@@ -51,6 +60,10 @@ pub struct SlowQuery {
     /// The slowest run sorted rows no index ordered
     /// (`SQLITE_STMTSTATUS_SORT`).
     pub sorted: bool,
+    /// SQLite VM instructions the slowest run executed
+    /// (`SQLITE_STMTSTATUS_VM_STEP`): a large ratio over returned rows during
+    /// an index search indicates a low-selectivity index.
+    pub vm_steps: u64,
     /// SQLite's query plan, one step per line.
     pub plan: String,
 }
@@ -89,6 +102,37 @@ impl SlowQuery {
                 "scans all of {}: an index on the columns this query filters or joins on would let it read only the matching rows",
                 scans.join(", ")
             ));
+        } else if self.vm_steps >= LOW_SELECTIVITY_MIN_VM_STEPS
+            && self.vm_steps / self.rows.max(1) >= LOW_SELECTIVITY_STEPS_PER_ROW
+        {
+            let mut searched_indexes: Vec<&str> = Vec::new();
+            for step in self.plan.lines() {
+                let step = step.trim_start_matches([' ', '|', '-', '`']);
+                let Some(rest) = step.strip_prefix("SEARCH ") else {
+                    continue;
+                };
+                let after_index = rest
+                    .split_once(" USING COVERING INDEX ")
+                    .or_else(|| rest.split_once(" USING INDEX "))
+                    .map(|(_, tail)| tail);
+                let Some(index) = after_index.and_then(|tail| tail.split(' ').next()) else {
+                    continue;
+                };
+                if index.starts_with("sqlite_autoindex_") || searched_indexes.contains(&index) {
+                    continue;
+                }
+                searched_indexes.push(index);
+            }
+            if !searched_indexes.is_empty() {
+                hints.push(format!(
+                    "searches via index {} while executing {} VM steps for {} row(s): a composite \
+                     index on the equality column followed by the range or ordering column would \
+                     let SQLite narrow the scan",
+                    searched_indexes.join(", "),
+                    self.vm_steps,
+                    self.rows,
+                ));
+            }
         }
         if sorted_enough && (self.sorted || self.plan.contains("USE TEMP B-TREE FOR ORDER BY")) {
             hints.push(
@@ -172,6 +216,7 @@ pub(crate) struct Run {
     pub rows: u64,
     pub scanned: u64,
     pub sorted: bool,
+    pub vm_steps: u64,
 }
 
 pub(crate) struct SlowLog {
@@ -206,6 +251,12 @@ impl Default for SlowLog {
 impl SlowLog {
     pub fn set_threshold(&mut self, threshold: Option<Duration>) {
         self.threshold = threshold;
+    }
+
+    /// Discard cached `EXPLAIN QUERY PLAN` strings (e.g. after `ANALYZE`
+    /// updates `sqlite_stat1` without changing `PRAGMA schema_version`).
+    pub(crate) fn clear_plans(&mut self) {
+        self.plans.clear();
     }
 
     /// Whether a run that took `elapsed` is slow.
@@ -257,6 +308,7 @@ impl SlowLog {
                 rows: 0,
                 scanned: 0,
                 sorted: false,
+                vm_steps: 0,
                 plan: plan.clone(),
             });
         // A plan read after DDL in this window replaces the stale one.
@@ -270,6 +322,7 @@ impl SlowLog {
             entry.rows = run.rows;
             entry.scanned = run.scanned;
             entry.sorted = run.sorted;
+            entry.vm_steps = run.vm_steps;
         }
     }
 
@@ -324,8 +377,33 @@ mod tests {
             rows: INDEX_HINT_MIN_ROWS,
             scanned: INDEX_HINT_MIN_ROWS,
             sorted,
+            vm_steps: 0,
             plan: plan.into(),
         }
+    }
+
+    #[test]
+    fn low_selectivity_index_search_advises_composite_index() {
+        let mut low_sel = shape("SEARCH t USING INDEX docs__ix(status) (status=?)", false);
+        low_sel.rows = 50;
+        low_sel.scanned = 0;
+        low_sel.vm_steps = 500_000;
+        let hint = low_sel.hint().expect("low-selectivity hint");
+        assert!(hint.contains("docs__ix(status)"), "{hint}");
+        assert!(hint.contains("composite index"), "{hint}");
+
+        // A selective lookup (low vm_steps or low steps/row) emits no hint.
+        let mut selective = shape("SEARCH t USING INDEX docs__ix(owner) (owner=?)", false);
+        selective.rows = 10;
+        selective.scanned = 0;
+        selective.vm_steps = 500;
+        assert_eq!(selective.hint(), None);
+
+        let mut autoindex = shape("SEARCH t USING INDEX sqlite_autoindex_docs_1 (id=?)", false);
+        autoindex.rows = 1;
+        autoindex.scanned = 0;
+        autoindex.vm_steps = 500_000;
+        assert_eq!(autoindex.hint(), None);
     }
 
     #[test]
@@ -373,6 +451,7 @@ mod tests {
             rows,
             scanned: rows,
             sorted: false,
+            vm_steps: 0,
         };
         let mut plans = 0;
         for (ms, rows) in [(60, 1), (90, 2), (70, 3)] {
