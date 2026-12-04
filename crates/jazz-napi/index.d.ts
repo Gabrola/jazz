@@ -782,6 +782,7 @@ export interface JazzCoreBackendResult {
   relation?: boolean
   rowId?: Buffer
   seq?: number
+  txId?: string
   snapshot?: Buffer
   explainedClauses?: number
   explainedRows?: Array<ExplainedReadRow>

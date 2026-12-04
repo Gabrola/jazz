@@ -277,6 +277,7 @@ function addCreatorAsMemberOption(writeContext?: string | null): boolean | undef
 
 export class EmbeddedBackendRuntime implements Runtime {
   private readonly writes = new Map<TxId, PendingWrite>();
+  private readonly pendingWrites = new Set<PendingWrite>();
   private readonly liveQueries = new Map<number, LiveSubscription>();
   private readonly transactions = new Map<OpenTransactionId, OpenTransactionState>();
   private readonly streamsInFlight = new Set<Promise<void>>();
@@ -288,6 +289,7 @@ export class EmbeddedBackendRuntime implements Runtime {
   private nextStreamId = 1;
   private unanswered = 0;
   private rejectedCount = 0;
+  private prunedCommitted = false;
   private lastRejection: { code: string; message: string; at: number } | null = null;
   private closed = false;
   private closePromise?: Promise<void>;
@@ -415,7 +417,7 @@ export class EmbeddedBackendRuntime implements Runtime {
 
   uploadStatus(): UploadStatus {
     let oldestPendingAt: number | null = null;
-    for (const write of this.writes.values()) {
+    for (const write of this.pendingWrites) {
       if (write.answered) continue;
       if (oldestPendingAt === null || write.madeAt < oldestPendingAt) {
         oldestPendingAt = write.madeAt;
@@ -1022,7 +1024,12 @@ export class EmbeddedBackendRuntime implements Runtime {
     const id = await txId;
     const write = this.writes.get(id);
     if (!write) {
-      if (typeof id === "string" && id.startsWith("embedded:")) return;
+      if (
+        (typeof id === "string" && id.startsWith("embedded:")) ||
+        (this.prunedCommitted && typeof id === "string" && /^[0-9a-f]{32}$/.test(id))
+      ) {
+        return;
+      }
       throw new Error(`unknown embedded write ${String(id)}`);
     }
     if (!options?.observeOnly) write.observed = true;
@@ -1055,7 +1062,7 @@ export class EmbeddedBackendRuntime implements Runtime {
       if (this.committing.size > 0) {
         await Promise.all([...this.committing]);
       }
-      const dones = [...this.writes.values()]
+      const dones = [...this.pendingWrites]
         .filter(
           (write) => !write.answered && (syncScope === undefined || write.writerKey === syncScope),
         )
@@ -1174,9 +1181,13 @@ export class EmbeddedBackendRuntime implements Runtime {
     promise: Promise<JazzCoreBackendResult>,
     writerKey: string,
     options?: { missingUpdateTable?: string; kind?: TransactionKind },
-  ): TxId {
-    const txId = `embedded:${this.nextWriteId++}` as TxId;
+  ): Promise<TxId> {
+    const fallbackId = `embedded:${this.nextWriteId++}` as TxId;
     const txKind = options?.kind ?? "mergeable";
+    let resolveTxId!: (id: TxId) => void;
+    const txIdPromise = new Promise<TxId>((resolve) => {
+      resolveTxId = resolve;
+    });
     const write: PendingWrite = {
       observed: false,
       answered: false,
@@ -1185,35 +1196,54 @@ export class EmbeddedBackendRuntime implements Runtime {
       writerKey,
       done: Promise.resolve(),
     };
+    this.pendingWrites.add(write);
     write.done = promise
       .then((reply) => {
         checkReply(reply, options?.missingUpdateTable);
+        const committedId = (reply.txId ?? fallbackId) as TxId;
         write.committed = true;
+        this.writes.set(committedId, write);
+        this.pruneWrites();
+        resolveTxId(committedId);
       })
       .catch((error: unknown) => {
         const failure = error instanceof Error ? error : new Error(String(error));
         const code = publicRejectionCode(failure);
         this.rejectedCount++;
         this.lastRejection = { code, message: failure.message, at: Date.now() };
-        queueMicrotask(() => {
+        this.writes.set(fallbackId, write);
+        this.pruneWrites();
+        resolveTxId(fallbackId);
+        // Deliver unobserved rejections after the entire microtask queue for
+        // `txIdPromise` drains (so chained `commitTransaction` / `WriteHandle` /
+        // `waitForTransaction` hops set `write.observed = true` and
+        // `observeCommittedWrites` records the writer before delivery).
+        const deliverUnobserved = () => {
           if (write.observed) return;
           this.mutationErrorCallback?.({
             code,
             reason: failure.message,
             transaction: {
-              transactionId: txId,
+              transactionId: fallbackId,
               kind: txKind,
               sealed: true,
               latestSettlement: {
                 kind: "rejected",
-                transactionId: txId,
+                transactionId: fallbackId,
                 code,
                 reason: failure.message,
               },
             },
           });
-        });
-        throw structuredWaitRejection(txId, failure, code) ?? failure;
+        };
+        if (typeof setImmediate === "function") {
+          const handle = setImmediate(deliverUnobserved) as unknown as { unref?: () => void };
+          handle.unref?.();
+        } else {
+          const timer = setTimeout(deliverUnobserved, 0);
+          (timer as { unref?: () => void }).unref?.();
+        }
+        throw structuredWaitRejection(fallbackId, failure, code) ?? failure;
       });
     write.done.catch(() => undefined);
     this.unanswered++;
@@ -1222,19 +1252,21 @@ export class EmbeddedBackendRuntime implements Runtime {
       .catch(() => undefined)
       .then(() => {
         write.answered = true;
+        this.pendingWrites.delete(write);
         this.unanswered--;
         this.notifySyncStatus();
       });
-    this.writes.set(txId, write);
-    this.pruneWrites();
-    return txId;
+    return txIdPromise;
   }
 
   private pruneWrites(): void {
     if (this.writes.size <= RETAINED_WRITES) return;
     for (const [txId, write] of this.writes) {
       if (this.writes.size <= RETAINED_WRITES) break;
-      if (write.committed) this.writes.delete(txId);
+      if (write.committed && write.answered) {
+        this.writes.delete(txId);
+        this.prunedCommitted = true;
+      }
     }
   }
 }
