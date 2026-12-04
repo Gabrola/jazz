@@ -3,7 +3,7 @@ import { assertRelationshipDeclaration } from "../relationships.js";
  * Analyze schema to derive forward and reverse relations.
  */
 
-import type { WasmSchema } from "../drivers/types.js";
+import type { ColumnDescriptor, WasmSchema } from "../drivers/types.js";
 
 /**
  * A relation between two tables (forward or reverse).
@@ -30,18 +30,35 @@ export interface Relation {
 export class AmbiguousRelationNameError extends Error {}
 export class DuplicateColumnNameError extends Error {}
 
+const analyzedRelationsCache = new WeakMap<WasmSchema, Map<string, Relation[]>>();
+
+/**
+ * Memoized {@link analyzeRelations} keyed by schema object identity.
+ * Only validated schemas are cached; malformed schemas still throw on every call.
+ * Callers must treat the returned map and its arrays as read-only.
+ */
+export function cachedAnalyzeRelations(schema: WasmSchema): Map<string, Relation[]> {
+  const cached = analyzedRelationsCache.get(schema);
+  if (cached) return cached;
+  const analyzed = analyzeRelations(schema);
+  analyzedRelationsCache.set(schema, analyzed);
+  return analyzed;
+}
+
 /** Resolve only declared relationships. Reference columns never imply aliases or inverses. */
 export function analyzeRelations(schema: WasmSchema): Map<string, Relation[]> {
   const result = new Map<string, Relation[]>();
+  const columnsByTable = new Map<string, Map<string, ColumnDescriptor>>();
   for (const [tableName, table] of Object.entries(schema)) {
-    const columns = new Set<string>();
+    const columns = new Map<string, ColumnDescriptor>();
     for (const column of table.columns) {
       if (columns.has(column.name))
         throw new DuplicateColumnNameError(
           `Table "${tableName}" has duplicate column descriptor "${column.name}".`,
         );
-      columns.add(column.name);
+      columns.set(column.name, column);
     }
+    columnsByTable.set(tableName, columns);
     result.set(tableName, []);
     for (const name of Object.keys(table.relations ?? {})) {
       if (
@@ -75,8 +92,8 @@ export function analyzeRelations(schema: WasmSchema): Map<string, Relation[]> {
         throw new Error(
           `Reverse relationship "${tableName}.${name}" references a forward relation targeting "${forward.table}", not "${tableName}".`,
         );
-      const source = declaration.kind === "forward" ? table : schema[declaration.table]!;
-      const column = source.columns.find((c) => c.name === forward.column);
+      const sourceTable = declaration.kind === "forward" ? tableName : declaration.table;
+      const column = columnsByTable.get(sourceTable)?.get(forward.column);
       if (!column)
         throw new Error(
           `Relationship "${tableName}.${name}" references unknown column "${forward.column}".`,

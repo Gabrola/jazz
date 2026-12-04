@@ -4,9 +4,14 @@ import { resolveQueryTable } from "./history-relation.js";
  * Transform WASM row results to typed TypeScript objects.
  */
 
-import type { Value as WasmValue, WasmRow, WasmSchema } from "../drivers/types.js";
-import type { ColumnType } from "../drivers/types.js";
-import { analyzeRelations, type Relation } from "../codegen/relation-analyzer.js";
+import type {
+  ColumnDescriptor,
+  ColumnType,
+  Value as WasmValue,
+  WasmRow,
+  WasmSchema,
+} from "../drivers/types.js";
+import { cachedAnalyzeRelations, type Relation } from "../codegen/relation-analyzer.js";
 import {
   isPermissionIntrospectionColumn,
   isProvenanceMagicColumn,
@@ -27,11 +32,12 @@ type BaseColumn = { name: string; columnType: ColumnType };
 
 type IncludePlan = {
   relation: Relation;
+  hiddenColumnName: string;
   nested: IncludePlan[];
   projection?: readonly string[];
   nestedRelationNames: readonly string[];
   /** Resolved on the first included row, then reused for every later row. */
-  baseColumns?: BaseColumn[];
+  baseColumns?: readonly BaseColumn[];
 };
 
 type NamedRowValues = Map<string, WasmValue> | Record<string, WasmValue>;
@@ -53,37 +59,68 @@ function getNamedValue(
   return valuesByColumn[name] ?? valuesByColumn[`user_${name}`];
 }
 
-function hasNamedValue(valuesByColumn: NamedRowValues | undefined, name: string): boolean {
-  if (!valuesByColumn) return false;
-  if (valuesByColumn instanceof Map) {
-    return valuesByColumn.has(name) || valuesByColumn.has(`user_${name}`);
+const defaultBaseColumnsCache = new WeakMap<WasmSchema[string], BaseColumn[]>();
+const tableColumnsByNameCache = new WeakMap<WasmSchema[string], Map<string, ColumnDescriptor>>();
+
+function tableColumnsByName(table: WasmSchema[string]): Map<string, ColumnDescriptor> {
+  let map = tableColumnsByNameCache.get(table);
+  if (!map) {
+    map = new Map();
+    for (const column of table.columns) {
+      if (!map.has(column.name)) map.set(column.name, column);
+    }
+    tableColumnsByNameCache.set(table, map);
   }
-  return name in valuesByColumn || `user_${name}` in valuesByColumn;
+  return map;
 }
 
 function resolveBaseColumns(
   tableName: string,
   schema: WasmSchema,
   projection?: readonly string[],
-): BaseColumn[] {
+): readonly BaseColumn[] {
   const table = resolveQueryTable(schema, tableName);
   if (!table) {
     throw new Error(`Unknown table "${tableName}" in schema`);
   }
 
-  return resolveSelectedColumns(tableName, schema, projection)
-    .map((columnName) => {
-      const magicType = magicColumnType(columnName);
-      if (magicType) {
-        return { name: columnName, columnType: magicType };
+  if (!projection || projection.length === 0) {
+    let cached = defaultBaseColumnsCache.get(table);
+    if (!cached) {
+      cached = [];
+      for (const column of table.columns) {
+        const magicType = magicColumnType(column.name);
+        if (magicType) {
+          cached.push({ name: column.name, columnType: magicType });
+        } else if (isPermissionIntrospectionColumn(column.name)) {
+          cached.push({ name: column.name, columnType: { type: "Boolean" } as const });
+        } else {
+          cached.push({ name: column.name, columnType: column.column_type });
+        }
       }
-      if (isPermissionIntrospectionColumn(columnName)) {
-        return { name: columnName, columnType: { type: "Boolean" } as const };
-      }
-      const column = table.columns.find((candidate) => candidate.name === columnName);
-      return column ? { name: column.name, columnType: column.column_type } : null;
-    })
-    .filter((column): column is BaseColumn => column !== null);
+      defaultBaseColumnsCache.set(table, cached);
+    }
+    return cached;
+  }
+
+  const columnsByName = tableColumnsByName(table);
+  const result: BaseColumn[] = [];
+  for (const columnName of resolveSelectedColumns(tableName, schema, projection)) {
+    const magicType = magicColumnType(columnName);
+    if (magicType) {
+      result.push({ name: columnName, columnType: magicType });
+      continue;
+    }
+    if (isPermissionIntrospectionColumn(columnName)) {
+      result.push({ name: columnName, columnType: { type: "Boolean" } as const });
+      continue;
+    }
+    const column = columnsByName.get(columnName);
+    if (column) {
+      result.push({ name: column.name, columnType: column.column_type });
+    }
+  }
+  return result;
 }
 
 function toByteArray(value: unknown): Uint8Array {
@@ -126,6 +163,7 @@ function buildIncludePlans(
 
     plans.push({
       relation,
+      hiddenColumnName: hiddenIncludeColumnName(relation.name),
       nested,
       nestedRelationNames: nested.map((plan) => plan.relation.name),
       projection: spec.select.length > 0 ? spec.select : undefined,
@@ -205,7 +243,7 @@ function transformRowValues(
   schema: WasmSchema,
   tableName: string,
   includePlans: IncludePlan[],
-  baseColumns: BaseColumn[],
+  baseColumns: readonly BaseColumn[],
   rowId?: string,
   valuesByColumn?: NamedRowValues,
   transformsByTable?: ReadColumnTransformRegistry,
@@ -225,11 +263,7 @@ function transformRowValues(
   for (let i = 0; i < baseColumns.length; i++) {
     const col = baseColumns[i];
     if (!col) continue;
-    const value = hasNamedValue(valuesByColumn, col.name)
-      ? getNamedValue(valuesByColumn, col.name)
-      : valuesByColumn
-        ? undefined
-        : values[i];
+    const value = valuesByColumn ? getNamedValue(valuesByColumn, col.name) : values[i];
     if (value !== undefined) {
       obj[col.name] = unwrapValue(value, col.columnType, col.name);
     }
@@ -238,14 +272,10 @@ function transformRowValues(
   for (let i = 0; i < includePlans.length; i++) {
     const plan = includePlans[i];
     if (!plan) continue;
-    const hiddenColumnName = hiddenIncludeColumnName(plan.relation.name);
-    const value = hasNamedValue(valuesByColumn, hiddenColumnName)
-      ? getNamedValue(valuesByColumn, hiddenColumnName)
-      : hasNamedValue(valuesByColumn, plan.relation.name)
-        ? getNamedValue(valuesByColumn, plan.relation.name)
-        : valuesByColumn
-          ? undefined
-          : values[baseColumns.length + i];
+    const value = valuesByColumn
+      ? (getNamedValue(valuesByColumn, plan.hiddenColumnName) ??
+        getNamedValue(valuesByColumn, plan.relation.name))
+      : values[baseColumns.length + i];
     if (value === undefined) {
       obj[plan.relation.name] = plan.relation.isArray ? [] : null;
       continue;
@@ -323,7 +353,7 @@ export function unwrapValue(v: WasmValue, columnType?: ColumnType, columnName?: 
 type PreparedRowTransform = {
   includePlans: IncludePlan[];
   includedRelationNames: readonly string[];
-  baseColumns?: BaseColumn[];
+  baseColumns?: readonly BaseColumn[];
 };
 
 function prepareRowTransform(
@@ -341,7 +371,7 @@ function prepareRowTransform(
       : buildIncludePlans(
           tableName,
           normalizeIncludeEntries(includes),
-          relations ?? analyzeRelations(schema),
+          relations ?? cachedAnalyzeRelations(schema),
         );
   return {
     includePlans,

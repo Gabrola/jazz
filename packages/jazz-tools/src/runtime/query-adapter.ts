@@ -14,7 +14,7 @@ import type { ColumnType, WasmSchema } from "../drivers/types.js";
 import { canonicalAuthorSubject } from "./author-id.js";
 import { stripColumnQualifier as stripQualifier } from "./query-column-name.js";
 import { toJsonText } from "./json-text.js";
-import { analyzeRelations, type Relation } from "../codegen/relation-analyzer.js";
+import { cachedAnalyzeRelations, type Relation } from "../codegen/relation-analyzer.js";
 import { magicColumnType } from "../magic-columns.js";
 import {
   normalizeBuiltQuery,
@@ -59,6 +59,20 @@ function relationColumnsForTable(
   ];
 }
 
+const tableColumnTypeCache = new WeakMap<WasmSchema[string], Map<string, ColumnType>>();
+
+function columnTypeMapForTable(tableSchema: WasmSchema[string]): Map<string, ColumnType> {
+  let map = tableColumnTypeCache.get(tableSchema);
+  if (!map) {
+    map = new Map();
+    for (const col of tableSchema.columns) {
+      if (!map.has(col.name)) map.set(col.name, col.column_type);
+    }
+    tableColumnTypeCache.set(tableSchema, map);
+  }
+  return map;
+}
+
 function getColumnType(schema: WasmSchema, table: string, column: string): ColumnType | undefined {
   // All tables have an implicit UUID primary key `id`.
   if (column === "id") return { type: "Uuid" };
@@ -66,8 +80,7 @@ function getColumnType(schema: WasmSchema, table: string, column: string): Colum
   if (magicType) return magicType;
   const tableSchema = resolveQueryTable(schema, table);
   if (!tableSchema) return undefined;
-  const col = tableSchema.columns.find((c) => c.name === column);
-  return col?.column_type;
+  return columnTypeMapForTable(tableSchema).get(column);
 }
 
 function toTimestampMs(value: unknown): number {
@@ -304,11 +317,13 @@ function toArraySubqueries(
   schema: WasmSchema,
   options?: { requireIncludes?: boolean },
 ): object[] {
+  const entries = Object.entries(includes);
+  if (entries.length === 0) return [];
   const tableRels = relations.get(tableName) || [];
   const subqueries: object[] = [];
   const requireCurrentLevelIncludes = options?.requireIncludes === true;
 
-  for (const [relName, spec] of Object.entries(includes)) {
+  for (const [relName, spec] of entries) {
     const rel = tableRels.find((r) => r.name === relName);
     if (!rel) {
       throw new Error(`Unknown relation "${relName}" on table "${tableName}"`);
@@ -817,9 +832,9 @@ function applyRelationWindow(input: RelExpr, relation: BuiltRelation, scope: str
 function translateBuilderToRelationIr(
   builderJson: string,
   schema: WasmSchema,
+  relations: Map<string, Relation[]> = cachedAnalyzeRelations(schema),
 ): { relation: RelExpr; outputTable: string } {
   const builder = normalizeBuiltQuery(JSON.parse(builderJson));
-  const relations = analyzeRelations(schema);
   const hops = builder.hops;
 
   if (builder.gather && Object.keys(builder.includes).length > 0) {
@@ -943,9 +958,9 @@ export function translateQuery(
   // An encrypted column is compared by the plaintext type its code uses.
   const schema = plainSchema(stored);
   const builder = prepared ?? normalizeBuiltQuery(JSON.parse(builderJson));
-  const relations = analyzeRelations(schema);
+  const relations = cachedAnalyzeRelations(schema);
   const translated = usesNativeRelationFeatures(builder)
-    ? translateBuilderToRelationIr(builderJson, schema)
+    ? translateBuilderToRelationIr(builderJson, schema, relations)
     : undefined;
   const outputTable = translated?.outputTable ?? builder.table;
   const selectColumns =

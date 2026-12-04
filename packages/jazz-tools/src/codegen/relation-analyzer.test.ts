@@ -11,6 +11,7 @@ import {
   AmbiguousRelationNameError,
   DuplicateColumnNameError,
   analyzeRelations,
+  cachedAnalyzeRelations,
 } from "./relation-analyzer.js";
 
 const uuid: ColumnType = { type: "Uuid" };
@@ -194,6 +195,41 @@ describe("analyzeRelations", () => {
   ])("refuses a declaration that is %s", (_, declaration) => {
     expect(() => analyzeRelations(schema({ relations: { owner: declaration } }))).toThrow(
       /Invalid relationship "todos\.owner"/,
+    );
+  });
+});
+
+describe("cachedAnalyzeRelations", () => {
+  it("memoizes validated relation maps per schema object identity", () => {
+    const first = schema(
+      {},
+      { relations: { todos: { kind: "reverse", table: "todos", relation: "owner" } } },
+    );
+    const second = schema(
+      {},
+      { relations: { todos: { kind: "reverse", table: "todos", relation: "owner" } } },
+    );
+
+    const a = cachedAnalyzeRelations(first);
+    const b = cachedAnalyzeRelations(first);
+    const c = cachedAnalyzeRelations(second);
+
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+    expect(a).toEqual(analyzeRelations(first));
+    expect(c).toEqual(analyzeRelations(second));
+  });
+
+  it("does not cache malformed schemas and throws on repeated calls", () => {
+    const invalid = schema({
+      relations: { owner: { kind: "forward", table: "missing_table", column: "ownerId" } },
+    });
+
+    expect(() => cachedAnalyzeRelations(invalid)).toThrow(
+      'Relationship "todos.owner" references unknown table "missing_table".',
+    );
+    expect(() => cachedAnalyzeRelations(invalid)).toThrow(
+      'Relationship "todos.owner" references unknown table "missing_table".',
     );
   });
 });

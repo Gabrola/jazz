@@ -126,7 +126,7 @@ import {
   setTrustedReservedSession,
 } from "./db-internal-session.js";
 import { notifyLocalWrite } from "./local-write-observer.js";
-import { analyzeRelations } from "../codegen/relation-analyzer.js";
+import { cachedAnalyzeRelations } from "../codegen/relation-analyzer.js";
 import {
   normalizeBuiltQuery,
   type BuiltRelation,
@@ -1297,7 +1297,7 @@ function prepareTransformRead<T>(
       transform: decode,
     };
   }
-  const relations = hasIncludes ? analyzeRelations(query._schema) : undefined;
+  const relations = hasIncludes ? cachedAnalyzeRelations(query._schema) : undefined;
   const prepare = (
     table: string,
     select: string[],
