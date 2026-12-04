@@ -221,6 +221,9 @@ pub struct NativeRelayWire {
     outbound: Arc<Mutex<FrameQueue>>,
     /// Signalled when outbound frames are queued.
     outbound_ready: Arc<tokio::sync::Notify>,
+    /// Signalled when the owner drains a full inbound queue: frames the
+    /// carrier left on its socket for want of room can come in now.
+    inbound_room: Arc<tokio::sync::Notify>,
     /// Set when the owner retired this connection: no more frames cross it.
     retired: Arc<AtomicBool>,
     /// Why the relay's database dropped this connection on its own (see
@@ -282,7 +285,14 @@ impl NativeRelayWire {
     }
 
     fn take_inbound(&self) -> Vec<Vec<u8>> {
-        Self::lock(&self.inbound).frames.drain(..).collect()
+        let mut inbound = Self::lock(&self.inbound);
+        let was_full = inbound.frames.len() >= NATIVE_RELAY_QUEUE_MAX_MESSAGES;
+        let frames: Vec<Vec<u8>> = inbound.frames.drain(..).collect();
+        drop(inbound);
+        if was_full {
+            self.inbound_room.notify_one();
+        }
+        frames
     }
 
     fn push_outbound(&self, frames: Vec<Vec<u8>>) {
@@ -1091,12 +1101,11 @@ impl Foreground {
         Ok(())
     }
 
-    /// Whether time-bound work is pending that a drive must re-check.
+    /// Whether encryption readiness is waiting to be observed on the next drive.
+    /// Database time-bound waits (reads, unopened subscriptions) wake via
+    /// `schedule_tick_after` deadlines instead of polling.
     fn awaits_time(&self) -> bool {
-        if !self.readiness.is_empty() {
-            return true;
-        }
-        !self.pending.is_empty() || self.subscriptions.values().any(|s| !s.opened)
+        !self.readiness.is_empty()
     }
 
     fn wake(&mut self) {
@@ -1180,11 +1189,14 @@ pub(crate) struct RelayWorker {
     rebuilt: bool,
     /// The last drive stopped at its round bound with work left.
     redrive: bool,
-    /// When time-bound waits were last evaluated.
+    /// When encryption readiness was last evaluated.
     timed: Instant,
     /// The keyless hooks an encrypted relay's databases open with unless a
     /// device UI peer brings the runtime's.
     keyless: Option<Rc<dyn jazz::e2ee::E2eeHooks>>,
+    /// Drives the owner has run, for tests that check an idle relay sleeps.
+    #[cfg(test)]
+    drives: usize,
 }
 
 /// The owner services immediate ticks and the earliest delayed tick per binding.
@@ -1319,6 +1331,8 @@ impl RelayWorker {
             redrive: false,
             timed: Instant::now(),
             keyless,
+            #[cfg(test)]
+            drives: 0,
         })
     }
 
@@ -1762,8 +1776,18 @@ impl RelayWorker {
         Ok(())
     }
 
+    /// Drives the owner has run so far.
+    #[cfg(test)]
+    pub(crate) fn drives(&self) -> usize {
+        self.drives
+    }
+
     /// Tick what asked for a tick and move frames until nothing moves.
     pub(crate) fn drive(&mut self) {
+        #[cfg(test)]
+        {
+            self.drives += 1;
+        }
         self.redrive = false;
         let now = Instant::now();
         for round in 0.. {
@@ -3454,9 +3478,13 @@ async fn bridge_connection(
                     "native relay socket dropped: {reason}"
                 )));
             }
+            // Every input has a signal: queued outbound frames, inbound
+            // frames and a freed send queue (the socket's wake), cancellation
+            // (the same wake) and room for frames left on the socket. No
+            // polling interval, so an idle link sleeps.
             _ = wire.outbound_ready.notified() => {},
             _ = wake.notified() => {},
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+            _ = wire.inbound_room.notified() => {},
         }
     }
 }
