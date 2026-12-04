@@ -13,7 +13,7 @@ use common::{
 };
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, SubscriptionEvent, block_on,
-    set_fold_policy_constants, set_hoist_pinned_policies,
+    set_fold_policy_constants, set_hoist_pinned_policies, set_lift_fk_exists,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{
@@ -635,8 +635,10 @@ fn folded_policies_hoisted_pins_and_factored_exists_simplify_query_plans() {
         child_shape.plan
     );
 
-    // 7. Leaf EXISTS factoring: 3 OR arms sharing `member_exists()` compile to 1 EXISTS vs 3 unfolded.
+    // 7. Leaf EXISTS factoring: 3 OR arms sharing `member_exists()` collapse 3 -> 1
+    // (both with FK-EXISTS lifting off as EXISTS, and with lifting on as IN subqueries).
     let q_factored = db.prepare_query(&Query::from("docs_factored")).unwrap();
+    set_lift_fk_exists(false);
     set_fold_policy_constants(false);
     let unfolded_rows =
         block_on(db.all_for_identity(&q_factored, ReadOpts::default(), bob)).unwrap();
@@ -653,5 +655,18 @@ fn folded_policies_hoisted_pins_and_factored_exists_simplify_query_plans() {
         folded_exists, 1,
         "factored SQL must collapse 3 identical EXISTS into 1:\nsql={}\nplan={}",
         folded_shapes[0].sql, folded_shapes[0].plan
+    );
+
+    // With FK-EXISTS lifting re-enabled, the single factored EXISTS lifts to a single IN subquery.
+    set_lift_fk_exists(true);
+    let lifted_rows = block_on(db.all_for_identity(&q_factored, ReadOpts::default(), bob)).unwrap();
+    let (lifted_shapes, _) = db.take_slow_queries();
+    assert_eq!(lifted_rows.len(), unfolded_rows.len());
+    assert_eq!(
+        lifted_shapes[0].sql.matches("IN (SELECT").count(),
+        1,
+        "factored + lifted SQL should emit 1 IN subquery:\nsql={}\nplan={}",
+        lifted_shapes[0].sql,
+        lifted_shapes[0].plan
     );
 }
