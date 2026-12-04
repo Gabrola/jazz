@@ -293,8 +293,10 @@ impl ServerBuilder {
             }
         }
         store.set_app(self.app_id.to_string());
-        let (catalogue_store, latest_catalogue_schema) = self.build_catalogue_store(&store)?;
-        let core_server_shell = self.build_core_server_shell(latest_catalogue_schema, &store)?;
+        let (catalogue_store, latest_catalogue_schema, preloaded_rows) =
+            self.build_catalogue_store(&store)?;
+        let core_server_shell =
+            self.build_core_server_shell(latest_catalogue_schema, &store, preloaded_rows)?;
         let runtime_catalogue_generation = if core_server_shell.is_some() {
             catalogue_store.generation()
         } else {
@@ -343,8 +345,18 @@ impl ServerBuilder {
     fn build_catalogue_store(
         &self,
         store: &AppStore,
-    ) -> Result<(StoredCatalogue, Option<Schema>), String> {
+    ) -> Result<
+        (
+            StoredCatalogue,
+            Option<Schema>,
+            jazz::catalogue::CatalogueRows,
+        ),
+        String,
+    > {
         let storage = store.catalogue()?;
+        let rows = store
+            .read_catalogue_on_store()
+            .map_err(|error| format!("failed to read durable catalogue: {error}"))?;
         let initial_schema = match &self.schema_mode {
             ServerSchemaMode::Fixed(schema) => Some(schema.clone()),
             ServerSchemaMode::Dynamic => None,
@@ -355,28 +367,28 @@ impl ServerBuilder {
             let schema_branches = test_schema_branches(initial_schema.as_ref());
             let local_durability_tiers =
                 std::collections::HashSet::from([self.local_durability_tier()]);
-            StoredCatalogue::with_test_observability(
+            StoredCatalogue::with_test_observability_from_rows(
                 initial_schema,
                 storage,
+                &rows,
                 schema_branches,
                 local_durability_tiers,
             )
-            .map_err(|error| format!("failed to read durable catalogue: {error}"))?
         };
         #[cfg(not(test))]
-        let store = StoredCatalogue::new(initial_schema, storage)
-            .map_err(|error| format!("failed to read durable catalogue: {error}"))?;
+        let store = StoredCatalogue::from_rows(initial_schema, storage, &rows);
 
         let latest_catalogue_schema = store
             .latest_published_schema()
             .map_err(|error| format!("failed to read latest catalogue schema: {error:?}"))?;
-        Ok((store, latest_catalogue_schema))
+        Ok((store, latest_catalogue_schema, rows))
     }
 
     fn build_core_server_shell(
         &self,
         latest_catalogue_schema: Option<Schema>,
         store: &AppStore,
+        preloaded_rows: jazz::catalogue::CatalogueRows,
     ) -> Result<Option<crate::server::ServerRuntimeHandle>, String> {
         let role = NodeRole::Core;
         if let Some(schema) = &self.core_server_shell_schema {
@@ -395,8 +407,13 @@ impl ServerBuilder {
                 };
                 // On reopen, the store's own admitted genesis / head revision
                 // opens directly inside `Owner::open_on`, so avoid compiling
-                // `latest_catalogue_schema` unless the store has neither.
-                Ok(Some(store.start_stored_runtime(schema, role)?))
+                // `latest_catalogue_schema` unless the store has neither, and
+                // reuse the catalogue rows already read on the store thread.
+                Ok(Some(store.start_stored_runtime_with_rows(
+                    schema,
+                    role,
+                    Some(preloaded_rows),
+                )?))
             }
         }
     }

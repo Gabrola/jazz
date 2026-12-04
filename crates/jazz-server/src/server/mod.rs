@@ -273,8 +273,17 @@ impl ServerState {
         // All websocket work has drained, so no route may still be using the
         // shell. Join its dedicated owner thread before exposing this server's
         // durable paths to a reopen or allowing process teardown to proceed.
+        // When `self.store` owns `shell`, closing `self.store` directly tears
+        // down the running `Owner` on the store thread without calling
+        // `stop_runtime()` (which would reopen SQLite for host tables only to
+        // close it again immediately below).
         let shell = self.core_server_shell.write().unwrap().take();
-        if let Some(shell) = shell
+        let shell_owned_by_store = shell
+            .as_ref()
+            .zip(self.store.as_ref())
+            .is_some_and(|(shell, store)| shell.same_store(store));
+        if !shell_owned_by_store
+            && let Some(shell) = shell
             && let Err(error) = shell.shutdown().await
         {
             tracing::error!(%error, "shutdown server shell storage failed");
@@ -287,8 +296,8 @@ impl ServerState {
             failed = true;
         }
         // The store outlives the shell's sessions but not the server: join
-        // its thread (already joined if the shell started) so the file is
-        // closed before the data dir can be reopened.
+        // its thread (closing any running runtime in place without reopening
+        // SQLite) so the file is closed before the data dir can be reopened.
         if let Some(store) = &self.store {
             let store = store.clone();
             let closed = tokio::task::spawn_blocking(move || store.close())
@@ -557,6 +566,102 @@ mod tests {
             .expect("foreign executor thread"),
             ShutdownPhase::StorageClosed,
             "foreign executor waits for the real durable-close barrier"
+        );
+    }
+
+    /// Opening a server with a running runtime and shutting it down opens
+    /// SQLite only once for the writer and once for the committed reader
+    /// (neither a throwaway reader probe in `open_runtime` nor a writer
+    /// reopen during `shutdown`), and a reopened server observes the
+    /// previously deployed bundle cleanly.
+    #[tokio::test]
+    async fn runtime_open_and_shutdown_do_not_reopen_storage_connections() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("jazz.sqlite");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_for_provider = Arc::clone(&opens);
+        let path_for_provider = db_path.clone();
+        let provider = move || {
+            opens_for_provider.fetch_add(1, Ordering::SeqCst);
+            jazz::storage::Storage::open(&path_for_provider).expect("open sqlite")
+        };
+
+        let schema = jazz::tools::public_schema::SchemaBuilder::new()
+            .table(
+                jazz::tools::public_schema::TableSchema::builder("notes")
+                    .column("body", jazz::tools::public_schema::ColumnType::Text),
+            )
+            .build();
+        let hash = jazz::tools::public_schema::SchemaHash::compute(&schema).to_string();
+
+        let built = ServerBuilder::new(AppId::from_name("shutdown-open-count"))
+            .with_storage(StorageBackend::managed(provider.clone()))
+            .build()
+            .await
+            .expect("build server");
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "AppStore::open opens exactly one writer and one committed reader"
+        );
+
+        let body = crate::portable::deployment::DeployRequest {
+            target_schema_hash: hash.clone(),
+            schemas: vec![crate::portable::deployment::DeploySchema {
+                hash: hash.clone(),
+                schema: schema.clone(),
+            }],
+            migrations: Vec::new(),
+            permissions: Default::default(),
+            allow_dropping_history: false,
+        };
+        let response =
+            crate::server::deployment::deploy_body(Arc::clone(&built.state), body.into())
+                .await
+                .expect("deploy schema");
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "deploying and opening the runtime must not open a throwaway reader connection"
+        );
+        assert!(
+            built
+                .state
+                .catalogue_store
+                .recent_bundle_hexes(4)
+                .contains(&response.bundle),
+            "catalogue_store index reflects the committed deployment without HostReader re-read"
+        );
+
+        assert_eq!(built.shutdown().await, ShutdownPhase::StorageClosed);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "shutdown must close the running runtime in place without reopening the SQLite writer"
+        );
+
+        // Reopen on the same SQLite file and verify the deployed bundle and
+        // runtime are immediately live.
+        let reopened = ServerBuilder::new(AppId::from_name("shutdown-open-count"))
+            .with_storage(StorageBackend::managed(provider))
+            .build()
+            .await
+            .expect("reopen server");
+        assert!(reopened.state.runtime().is_some());
+        assert!(
+            reopened
+                .state
+                .catalogue_store
+                .recent_bundle_hexes(4)
+                .contains(&response.bundle)
+        );
+        assert_eq!(reopened.shutdown().await, ShutdownPhase::StorageClosed);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            4,
+            "reopen + shutdown adds only one writer and one reader open"
         );
     }
 }

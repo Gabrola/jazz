@@ -143,11 +143,13 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
                 app,
                 initial,
                 registry_tables,
+                None,
                 |config| match chunk_store {
                     Some(store) => config.with_chunk_store(store).with_host_chunk_io(),
                     None => config,
                 },
-            )?,
+            )?
+            .0,
             next_session: 1,
             edges: HashMap::new(),
             thin_ingress: Arc::new(tokio::sync::Semaphore::new(THIN_INGRESS_SERVER_BUDGET)),
