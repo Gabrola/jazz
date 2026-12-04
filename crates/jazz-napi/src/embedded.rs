@@ -260,97 +260,50 @@ impl JazzCore {
 
     /// Open a direct in-process backend bridge pinned to `bundle`, bypassing
     /// the synthetic WebSocket loop and duplicate in-memory replica for
-    /// embedded `createJazz({ store: sqlite() | memory() })`.
+    /// embedded `createJazz({ store: sqlite() | memory() })`. Both live
+    /// subscription events and operation replies are delivered in strict FIFO
+    /// causal order through `on_message`.
     #[napi(
         js_name = "openBackendBridge",
-        ts_args_type = "bundle: string, onEvent: (err: Error | null, event: JazzCoreBackendSubEvent) => void, onReply: (err: Error | null, reply: JazzCoreBackendResult) => void",
+        ts_args_type = "bundle: string, onMessage: (err: Error | null, message: JazzCoreBackendMessage) => void",
         ts_return_type = "Promise<JazzCoreBackendBridge>"
     )]
     pub fn open_backend_bridge<'env>(
         &self,
         env: &'env Env,
         bundle: String,
-        on_event: Function<'_, JazzCoreBackendSubEvent, ()>,
-        on_reply: Function<'_, JazzCoreBackendResult, ()>,
+        on_message: Function<'_, JazzCoreBackendMessage, ()>,
     ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendBridge>> {
-        let callback: ThreadsafeFunction<
-            JazzCoreBackendSubEvent,
-            (),
-            JazzCoreBackendSubEvent,
-            Status,
-            true,
-        > = on_event
-            .build_threadsafe_function::<JazzCoreBackendSubEvent>()
+        let message_callback: BridgeMsgTsfn = on_message
+            .build_threadsafe_function::<JazzCoreBackendMessage>()
             .callee_handled::<true>()
             .build()?;
-        let reply_callback: ReplyTsfn = on_reply
-            .build_threadsafe_function::<JazzCoreBackendResult>()
-            .callee_handled::<true>()
-            .build()?;
+        let msg_tx: Arc<Mutex<Option<BridgeMsgTsfn>>> =
+            Arc::new(Mutex::new(Some(message_callback)));
+        let event_tx = Arc::clone(&msg_tx);
         let server = Arc::clone(&self.server);
         env.spawn_future(async move {
-            let (handle, mut events_rx) = server
-                .open_backend_bridge(&bundle)
+            let sink = Arc::new(move |event: BackendSubEvent| -> bool {
+                let js_event = JazzCoreBackendSubEvent::from_backend_event(event);
+                let guard = event_tx.lock().expect("msg_tx lock");
+                let Some(tsfn) = guard.as_ref() else {
+                    return false;
+                };
+                tsfn.call(
+                    Ok(JazzCoreBackendMessage {
+                        event: Some(js_event),
+                        reply: None,
+                    }),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                ) == Status::Ok
+            });
+            let handle = server
+                .open_backend_bridge_with_sink(&bundle, sink)
                 .await
                 .map_err(napi::Error::from_reason)?;
-            server.runtime().spawn(async move {
-                while let Some(event) = events_rx.recv().await {
-                    let js_event = match event {
-                        BackendSubEvent::Delta {
-                            subscription,
-                            delta,
-                            reset,
-                            coalesced,
-                            settled,
-                            tier,
-                            unreadable,
-                        } => JazzCoreBackendSubEvent {
-                            subscription: subscription as f64,
-                            kind: "delta".to_owned(),
-                            delta: Some(delta.into()),
-                            reset: Some(reset),
-                            coalesced: Some(coalesced),
-                            settled: Some(settled),
-                            tier: Some(tier),
-                            unreadable,
-                            code: None,
-                            detail: None,
-                        },
-                        BackendSubEvent::Closed { subscription } => JazzCoreBackendSubEvent {
-                            subscription: subscription as f64,
-                            kind: "closed".to_owned(),
-                            delta: None,
-                            reset: None,
-                            coalesced: None,
-                            settled: None,
-                            tier: None,
-                            unreadable: None,
-                            code: None,
-                            detail: None,
-                        },
-                        BackendSubEvent::Rejected {
-                            subscription,
-                            code,
-                            detail,
-                        } => JazzCoreBackendSubEvent {
-                            subscription: subscription as f64,
-                            kind: "rejected".to_owned(),
-                            delta: None,
-                            reset: None,
-                            coalesced: None,
-                            settled: None,
-                            tier: None,
-                            unreadable: None,
-                            code: Some(code),
-                            detail: Some(detail),
-                        },
-                    };
-                    callback.call(Ok(js_event), ThreadsafeFunctionCallMode::NonBlocking);
-                }
-            });
             Ok(JazzCoreBackendBridge {
                 handle,
-                reply_tx: Arc::new(Mutex::new(Some(reply_callback))),
+                msg_tx,
                 admitted_local_first: Mutex::new(HashMap::new()),
             })
         })
@@ -516,16 +469,82 @@ pub struct JazzCoreBackendSubEvent {
     pub detail: Option<String>,
 }
 
-type ReplyTsfn = ThreadsafeFunction<JazzCoreBackendResult, (), JazzCoreBackendResult, Status, true>;
+impl JazzCoreBackendSubEvent {
+    fn from_backend_event(event: BackendSubEvent) -> Self {
+        match event {
+            BackendSubEvent::Delta {
+                subscription,
+                delta,
+                reset,
+                coalesced,
+                settled,
+                tier,
+                unreadable,
+            } => Self {
+                subscription: subscription as f64,
+                kind: "delta".to_owned(),
+                delta: Some(delta.into()),
+                reset: Some(reset),
+                coalesced: Some(coalesced),
+                settled: Some(settled),
+                tier: Some(tier),
+                unreadable,
+                code: None,
+                detail: None,
+            },
+            BackendSubEvent::Closed { subscription } => Self {
+                subscription: subscription as f64,
+                kind: "closed".to_owned(),
+                delta: None,
+                reset: None,
+                coalesced: None,
+                settled: None,
+                tier: None,
+                unreadable: None,
+                code: None,
+                detail: None,
+            },
+            BackendSubEvent::Rejected {
+                subscription,
+                code,
+                detail,
+            } => Self {
+                subscription: subscription as f64,
+                kind: "rejected".to_owned(),
+                delta: None,
+                reset: None,
+                coalesced: None,
+                settled: None,
+                tier: None,
+                unreadable: None,
+                code: Some(code),
+                detail: Some(detail),
+            },
+        }
+    }
+}
+
+/// Multiplexed message delivered in strict FIFO causal order over a single
+/// persistent `ThreadsafeFunction` shared by subscription events and op
+/// replies.
+#[napi(object)]
+pub struct JazzCoreBackendMessage {
+    pub event: Option<JazzCoreBackendSubEvent>,
+    pub reply: Option<JazzCoreBackendResult>,
+}
+
+type BridgeMsgTsfn =
+    ThreadsafeFunction<JazzCoreBackendMessage, (), JazzCoreBackendMessage, Status, true>;
 
 /// Direct non-wire in-process handle onto an embedded [`JazzCore`]'s
 /// authoritative `Owner.db`. Every method enqueues synchronously onto the
-/// store thread's FIFO channel and delivers its reply over a single persistent
-/// `ThreadsafeFunction` without spawning per-operation Tokio tasks.
+/// store thread's FIFO channel and delivers both subscription events and
+/// replies over a single persistent `ThreadsafeFunction` without spawning
+/// per-operation or per-bridge Tokio tasks.
 #[napi]
 pub struct JazzCoreBackendBridge {
     handle: BackendBridgeHandle,
-    reply_tx: Arc<Mutex<Option<ReplyTsfn>>>,
+    msg_tx: Arc<Mutex<Option<BridgeMsgTsfn>>>,
     admitted_local_first: Mutex<HashMap<String, u64>>,
 }
 
@@ -954,24 +973,30 @@ impl JazzCoreBackendBridge {
     #[napi(js_name = "close")]
     pub fn close<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
         let rx = self.handle.close_async();
-        let reply_tx = Arc::clone(&self.reply_tx);
+        let msg_tx = Arc::clone(&self.msg_tx);
         env.spawn_future(async move {
             let _ = rx.await;
-            reply_tx.lock().expect("reply_tx lock").take();
+            msg_tx.lock().expect("msg_tx lock").take();
             Ok(())
         })
     }
 
     fn dispatch_op(&self, req_id: f64, op: BackendOp) -> napi::Result<()> {
-        if self.reply_tx.lock().expect("reply_tx lock").is_none() {
+        if self.msg_tx.lock().expect("msg_tx lock").is_none() {
             return Err(napi::Error::from_reason("Jazz backend bridge is closed"));
         }
-        let reply_tx = Arc::clone(&self.reply_tx);
+        let msg_tx = Arc::clone(&self.msg_tx);
         self.handle.enqueue_with(op, move |outcome| {
             let mut result = JazzCoreBackendResult::from_outcome(outcome);
             result.req_id = Some(req_id);
-            if let Some(tsfn) = reply_tx.lock().expect("reply_tx lock").as_ref() {
-                tsfn.call(Ok(result), ThreadsafeFunctionCallMode::NonBlocking);
+            if let Some(tsfn) = msg_tx.lock().expect("msg_tx lock").as_ref() {
+                tsfn.call(
+                    Ok(JazzCoreBackendMessage {
+                        event: None,
+                        reply: Some(result),
+                    }),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
             }
         });
         Ok(())

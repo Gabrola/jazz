@@ -164,14 +164,14 @@ impl EmbeddedServer {
         Ok(peer)
     }
 
-    /// Open a direct in-process backend bridge pinned to `bundle_hex`.
-    pub async fn open_backend_bridge(
+    fn resolve_backend_bridge_target(
         &self,
         bundle_hex: &str,
     ) -> Result<
         (
-            crate::runtime::BackendBridgeHandle,
-            tokio::sync::mpsc::UnboundedReceiver<crate::runtime::BackendSubEvent>,
+            crate::runtime::ServerRuntimeHandle,
+            jazz::catalogue::BundleId,
+            jazz::tools::public_schema::SchemaHash,
         ),
         String,
     > {
@@ -194,7 +194,35 @@ impl EmbeddedServer {
             .state
             .runtime()
             .ok_or_else(|| "server runtime is not running".to_owned())?;
+        Ok((runtime, bundle, schema_hash))
+    }
+
+    /// Open a direct in-process backend bridge pinned to `bundle_hex`.
+    pub async fn open_backend_bridge(
+        &self,
+        bundle_hex: &str,
+    ) -> Result<
+        (
+            crate::runtime::BackendBridgeHandle,
+            tokio::sync::mpsc::UnboundedReceiver<crate::runtime::BackendSubEvent>,
+        ),
+        String,
+    > {
+        let (runtime, bundle, schema_hash) = self.resolve_backend_bridge_target(bundle_hex)?;
         runtime.open_backend_bridge(bundle, schema_hash).await
+    }
+
+    /// Open a direct in-process backend bridge pinned to `bundle_hex`, pushing
+    /// subscription events directly through `sink` on the store thread.
+    pub async fn open_backend_bridge_with_sink(
+        &self,
+        bundle_hex: &str,
+        sink: Arc<dyn Fn(crate::runtime::BackendSubEvent) -> bool + Send + Sync>,
+    ) -> Result<crate::runtime::BackendBridgeHandle, String> {
+        let (runtime, bundle, schema_hash) = self.resolve_backend_bridge_target(bundle_hex)?;
+        runtime
+            .open_backend_bridge_with_sink(bundle, schema_hash, sink)
+            .await
     }
 
     /// Stop serving and close storage. Open sessions are closed first.
