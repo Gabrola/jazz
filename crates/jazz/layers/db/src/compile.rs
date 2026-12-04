@@ -280,16 +280,21 @@ pub struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
-    /// Pins of the root row's columns: `(column SQL, placeholder)` for each
-    /// top-level `column IS literal` filter of a plain read (see
-    /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
-    pins: Vec<(String, String)>,
+    /// Pins of the root row's columns: `(column SQL, placeholder, literal)` for
+    /// each top-level `column IS literal` filter of a plain read (see
+    /// [`Ctx::pinned_term`]). `literal` is `Some` for non-rebindable filter
+    /// pins (never `id` or a child batch's parent parameter), letting constant
+    /// policy comparisons fold at compile time. Recorded while `capture_pins` is set.
+    pins: Vec<(String, String, Option<Sql>)>,
     capture_pins: bool,
     /// Whether the root read policy is compiling with `pins` in force.
     pinning: bool,
     /// Whether a plain read pins its root policy at all (off for the
     /// differential tests' reference compile).
     pub hoist_pins: bool,
+    /// Whether compile-time policy constant folding and leaf `EXISTS`
+    /// factoring are active (off for differential tests' reference compile).
+    pub fold_policies: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -415,6 +420,7 @@ pub struct Compiled {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static FOLD_POLICIES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Whether reads compiled on this thread pin their root read policy to
@@ -433,6 +439,25 @@ fn hoist_pins() -> bool {
 
 #[cfg(not(any(test, feature = "testing")))]
 fn hoist_pins() -> bool {
+    true
+}
+
+/// Whether policies compiled on this thread fold 0-row session predicates,
+/// simplify boolean constants, and factor duplicate leaf `EXISTS` subqueries.
+/// On by default; differential tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_fold_policy_constants(on: bool) {
+    FOLD_POLICIES.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn fold_policies() -> bool {
+    FOLD_POLICIES.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn fold_policies() -> bool {
     true
 }
 
@@ -466,6 +491,7 @@ impl<'a> Ctx<'a> {
             capture_pins: false,
             pinning: false,
             hoist_pins: hoist_pins(),
+            fold_policies: fold_policies(),
         }
     }
 
@@ -751,12 +777,7 @@ impl<'a> Ctx<'a> {
         path: &[String],
         ty: Option<&ValueType>,
     ) -> Result<Term, Error> {
-        let value = session.resolve(path);
-        let value = match ty {
-            Some(ty) if is_claim(path) => value.and_then(|value| claim_as(ty, value)),
-            _ => value,
-        };
-        self.present(value)
+        self.present(resolve_claim(session, path, ty))
     }
 
     /// A table by this schema's name for it; its stored name joins the
@@ -1057,7 +1078,7 @@ impl<'a> Ctx<'a> {
             wheres.push(format!("({alias}._state & {STATE_DELETED}) = 0"));
         }
         for filter in &query.filters {
-            self.capture_pins = matches!(filter, Predicate::Eq(..));
+            self.capture_pins = true;
             let sql = self.predicate(filter, table, alias);
             self.capture_pins = false;
             wheres.push(sql?);
@@ -1155,6 +1176,7 @@ impl<'a> Ctx<'a> {
                     return Err(unsupported(format!("reading {column} in joins")));
                 }
             }
+            self.pinning = self.hoist_pins;
             let (table, arm_projection, wheres) = self.root_rows(arm, include_deleted)?;
             let columns = arm_projection
                 .iter()
@@ -1805,13 +1827,24 @@ impl<'a> Ctx<'a> {
             format!("({alias}._state & {STATE_DELETED}) = 0"),
             correlate(child, alias, &array.inner_column, &correlated)?,
         ];
+        if !elements && parent_param.is_some() && pinnable(child, &array.inner_column) {
+            let sql = column_sql(child, alias, &array.inner_column)?;
+            self.pins.push((sql, parent.clone(), None));
+        }
         for filter in &array.filters {
-            wheres.push(self.predicate(filter, child, alias)?);
+            self.capture_pins = true;
+            let sql = self.predicate(filter, child, alias);
+            self.capture_pins = false;
+            wheres.push(sql?);
         }
         self.array_requirements(child, alias, &array.nested_arrays, &mut wheres)?;
         if let Some(session) = self.policy {
-            wheres.push(self.read_policy(child, alias, session)?);
+            self.pinning = self.hoist_pins && !self.pins.is_empty();
+            let policy = self.read_policy(child, alias, session);
+            self.pinning = false;
+            wheres.push(policy?);
         }
+        self.pins.clear();
         let order = self.order_sql(child, alias, &array.order_by)?;
         let columns = projection
             .iter()
@@ -2231,16 +2264,20 @@ impl<'a> Ctx<'a> {
                 and(&parts)
             }
             Predicate::Any(children) => {
+                let capture = std::mem::replace(&mut self.capture_pins, false);
                 let parts = children
                     .iter()
                     .map(|child| self.predicate(child, table, alias))
-                    .collect::<Result<Vec<_>, _>>()?;
-                or(&parts)
+                    .collect::<Result<Vec<_>, _>>();
+                self.capture_pins = capture;
+                or(&parts?)
             }
-            Predicate::Not(child) => format!(
-                "(NOT COALESCE({}, 0))",
-                self.predicate(child, table, alias)?
-            ),
+            Predicate::Not(child) => {
+                let capture = std::mem::replace(&mut self.capture_pins, false);
+                let inner = self.predicate(child, table, alias);
+                self.capture_pins = capture;
+                format!("(NOT COALESCE({}, 0))", inner?)
+            }
             Predicate::Eq(l, r) => {
                 let sql = self.cmp2(CmpOp::Eq, l, r, table, alias)?;
                 if is_id(l) || is_id(r) {
@@ -2346,11 +2383,12 @@ impl<'a> Ctx<'a> {
                     | (value @ Term::Bound(..), Term::Sql(sql)) => (Some(sql), value),
                     _ => (None, &Term::Missing),
                 };
-                if let (Some(sql), Term::Bound(placeholder, _)) = (column_term, value)
+                if let (Some(sql), Term::Bound(placeholder, literal)) = (column_term, value)
                     && *sql == column_sql(table, alias, column)?
-                    && !self.pins.iter().any(|(pinned, _)| pinned == sql)
+                    && !self.pins.iter().any(|(pinned, _, _)| pinned == sql)
                 {
-                    self.pins.push((sql.clone(), placeholder.clone()));
+                    let foldable = (column != "id").then(|| literal.clone());
+                    self.pins.push((sql.clone(), placeholder.clone(), foldable));
                 }
             }
         }
@@ -2499,12 +2537,18 @@ impl<'a> Ctx<'a> {
         Ok(match policy {
             PolicyExpr::True => "1".to_owned(),
             PolicyExpr::False => "0".to_owned(),
+            PolicyExpr::And(parts) if self.fold_policies => {
+                self.policy_and_folded(parts, table, alias, outer, session, depth)?
+            }
             PolicyExpr::And(parts) => {
                 let parts = parts
                     .iter()
                     .map(|p| recurse(self, p))
                     .collect::<Result<Vec<_>, _>>()?;
                 and(&parts)
+            }
+            PolicyExpr::Or(parts) if self.fold_policies => {
+                self.policy_or_folded(parts, table, alias, outer, session, depth)?
             }
             PolicyExpr::Or(parts) => {
                 let parts = parts
@@ -2514,12 +2558,20 @@ impl<'a> Ctx<'a> {
                 or(&parts)
             }
             PolicyExpr::Not(inner) => {
+                let mark = self.params.len();
                 let unknown = self.unknown_identities;
                 let inner = recurse(self, inner)?;
                 if self.unknown_identities > unknown {
                     // Its operand compares with an identity this store does
                     // not know: false, not the negation of a comparison
                     // that held for no row.
+                    self.params.truncate(mark);
+                    "0".to_owned()
+                } else if self.fold_policies && inner == "0" {
+                    self.params.truncate(mark);
+                    "1".to_owned()
+                } else if self.fold_policies && inner == "1" {
+                    self.params.truncate(mark);
                     "0".to_owned()
                 } else {
                     format!("(NOT COALESCE({inner}, 0))")
@@ -2539,21 +2591,50 @@ impl<'a> Ctx<'a> {
                 op,
                 value: PolicyValue::SessionRef(path),
             } if is_claim(path) => {
+                let mark = self.params.len();
+                let unknown = self.unknown_identities;
                 let left = self.pinned_term(table, alias, column)?;
                 let right = self.claim_term(session, path, table.column_type(column))?;
-                self.cmp(op.clone(), left, right)?
+                if self.fold_policies
+                    && self.unknown_identities == unknown
+                    && let (Some(l), Term::Bound(_, r)) = (self.pinned_literal(&left), &right)
+                {
+                    self.params.truncate(mark);
+                    bool_sql(eval_sql_cmp(op, &l, r))
+                } else {
+                    self.cmp(op.clone(), left, right)?
+                }
             }
             PolicyExpr::Cmp { column, op, value } => {
+                let mark = self.params.len();
+                let unknown = self.unknown_identities;
                 let left = self.pinned_term(table, alias, column)?;
                 let right = self.policy_value(value, outer, session)?;
-                self.cmp(op.clone(), left, right)?
+                if self.fold_policies
+                    && self.unknown_identities == unknown
+                    && let (Some(l), Term::Bound(_, r)) = (self.pinned_literal(&left), &right)
+                {
+                    self.params.truncate(mark);
+                    bool_sql(eval_sql_cmp(op, &l, r))
+                } else {
+                    self.cmp(op.clone(), left, right)?
+                }
             }
             PolicyExpr::SessionCmp { path, op, value } => {
                 refuse_removed_auth_mode(path, std::slice::from_ref(value))?;
                 let right = public_value(value)?;
-                let left = self.claim_term(session, path, literal_type(&right).as_ref())?;
-                let right = self.value_term(&right)?;
-                self.cmp(op.clone(), left, right)?
+                if self.fold_policies {
+                    let left = resolve_claim(session, path, literal_type(&right).as_ref());
+                    let holds = match (left.map(|v| to_sql(&v)).transpose()?, to_sql(&right)?) {
+                        (Some(Some(l)), Some(r)) => eval_sql_cmp(op, &l, &r),
+                        _ => false,
+                    };
+                    bool_sql(holds)
+                } else {
+                    let left = self.claim_term(session, path, literal_type(&right).as_ref())?;
+                    let right = self.value_term(&right)?;
+                    self.cmp(op.clone(), left, right)?
+                }
             }
             PolicyExpr::IsNull { column } => {
                 format!("({} IS NULL)", column_sql(table, alias, column)?)
@@ -2633,16 +2714,42 @@ impl<'a> Ctx<'a> {
                         None => groups.push((ty, vec![value])),
                     }
                 }
-                let mut parts = Vec::with_capacity(groups.len());
-                for (ty, members) in groups {
-                    let left = self.claim_term(session, path, ty.as_ref())?;
-                    let options = members
-                        .into_iter()
-                        .map(|value| self.value_term(value))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    parts.push(self.in_list(left, options)?);
+                if self.fold_policies {
+                    let mut holds = false;
+                    for (ty, members) in groups {
+                        let left = resolve_claim(session, path, ty.as_ref());
+                        let left_sql = match left {
+                            Some(value) => to_sql(&value)?,
+                            None => None,
+                        };
+                        let mut member_sqls = Vec::with_capacity(members.len());
+                        for value in members {
+                            if let Some(sql) = to_sql(value)? {
+                                member_sqls.push(sql);
+                            }
+                        }
+                        if let Some(left_sql) = left_sql
+                            && !matches!(left_sql, Sql::Null)
+                            && member_sqls
+                                .iter()
+                                .any(|opt| !matches!(opt, Sql::Null) && sql_eq(&left_sql, opt))
+                        {
+                            holds = true;
+                        }
+                    }
+                    bool_sql(holds)
+                } else {
+                    let mut parts = Vec::with_capacity(groups.len());
+                    for (ty, members) in groups {
+                        let left = self.claim_term(session, path, ty.as_ref())?;
+                        let options = members
+                            .into_iter()
+                            .map(|value| self.value_term(value))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        parts.push(self.in_list(left, options)?);
+                    }
+                    or(&parts)
                 }
-                or(&parts)
             }
             // Both sides are known at compile time: an array claim holds the
             // value, or a text claim contains it.
@@ -2681,13 +2788,19 @@ impl<'a> Ctx<'a> {
                 condition,
             } => {
                 let target = self.table(target)?;
+                let mark = self.params.len();
                 let e = self.alias("e");
                 let inner =
                     self.policy_expr(condition, target, &e, Some((table, alias)), session, depth)?;
-                semi_join(
-                    format!("{} AS {e}", self.source(target)?),
-                    vec![format!("({e}._state & {STATE_DELETED}) = 0"), inner],
-                )
+                if self.fold_policies && inner == "0" {
+                    self.params.truncate(mark);
+                    return Ok("0".to_owned());
+                }
+                let mut conds = vec![format!("({e}._state & {STATE_DELETED}) = 0")];
+                if !self.fold_policies || inner != "1" {
+                    conds.push(inner);
+                }
+                semi_join(format!("{} AS {e}", self.source(target)?), conds)
             }
             // The relation's outer row is the row under check, also inside
             // an EXISTS over another table (as `__jazz_outer_row` is).
@@ -2717,6 +2830,7 @@ impl<'a> Ctx<'a> {
                     return self
                         .ancestor_closure(target, alias, via_column, &chain, bound, session);
                 }
+                let mark = self.params.len();
                 let p = self.alias("p");
                 let inner = match target.policy(*operation) {
                     None => "0".to_owned(),
@@ -2724,12 +2838,23 @@ impl<'a> Ctx<'a> {
                         self.policy_expr(policy, target, &p, None, session, depth - 1)?
                     }
                 };
-                // An array reference inherits from any row it names.
-                let on = self.join_key((target, &p, "id"), (table, alias, via_column))?;
-                semi_join(
-                    format!("{} AS {p}", self.source(target)?),
-                    vec![on, format!("({p}._state & {STATE_DELETED}) = 0"), inner],
-                )
+                if self.fold_policies && inner == "0" {
+                    self.params.truncate(mark);
+                    return Ok("0".to_owned());
+                }
+                // An array reference inherits from any row it names; a scalar
+                // reference honours a pinned filter value on `via_column`.
+                let on = if !is_array(table, via_column) {
+                    let rhs = self.pinned_term(table, alias, via_column)?;
+                    format!("{p}.id = {}", rhs.sql().expect("scalar column"))
+                } else {
+                    self.join_key((target, &p, "id"), (table, alias, via_column))?
+                };
+                let mut conds = vec![on, format!("({p}._state & {STATE_DELETED}) = 0")];
+                if !self.fold_policies || inner != "1" {
+                    conds.push(inner);
+                }
+                semi_join(format!("{} AS {p}", self.source(target)?), conds)
             }
             PolicyExpr::InheritsReferencing {
                 operation,
@@ -2742,6 +2867,7 @@ impl<'a> Ctx<'a> {
                     return Ok("0".to_owned());
                 }
                 let source = self.table(source_table)?;
+                let mark = self.params.len();
                 let s = self.alias("s");
                 let inner = match source.policy(*operation) {
                     None => "0".to_owned(),
@@ -2749,15 +2875,21 @@ impl<'a> Ctx<'a> {
                         self.policy_expr(policy, source, &s, None, session, depth - 1)?
                     }
                 };
+                if self.fold_policies && inner == "0" {
+                    self.params.truncate(mark);
+                    return Ok("0".to_owned());
+                }
+                let id_term = self.pinned_term(table, alias, "id")?;
+                let id_sql = id_term.sql().expect("id column");
+                let mut conds = vec![
+                    correlate(source, &s, via_column, id_sql)?,
+                    format!("({s}._state & {STATE_DELETED}) = 0"),
+                ];
+                if !self.fold_policies || inner != "1" {
+                    conds.push(inner);
+                }
                 // An array reference grants when it lists the row's id.
-                semi_join(
-                    format!("{} AS {s}", self.source(source)?),
-                    vec![
-                        correlate(source, &s, via_column, &format!("{alias}.id"))?,
-                        format!("({s}._state & {STATE_DELETED}) = 0"),
-                        inner,
-                    ],
-                )
+                semi_join(format!("{} AS {s}", self.source(source)?), conds)
             }
             PolicyExpr::InheritsFrom {
                 operation,
@@ -2891,35 +3023,202 @@ impl<'a> Ctx<'a> {
         bound: usize,
         session: &Session,
     ) -> Result<String, Error> {
+        let mark = self.params.len();
         let c = self.alias("anc");
         let p = self.alias("p");
         let a = self.alias("a");
-        let seed = column_sql(table, alias, via)?;
+        let seed = if !is_array(table, via) {
+            self.pinned_term(table, alias, via)?
+                .sql()
+                .expect("scalar column")
+                .to_owned()
+        } else {
+            column_sql(table, alias, via)?
+        };
         let parent = column_sql(table, &p, via)?;
-        let steps = self.source(table)?;
+        let guards_mark = self.params.len();
         let mut step = vec![
             format!("({p}._state & {STATE_DELETED}) = 0"),
             format!("{c}.d < {bound}"),
         ];
+        let mut guard_false = false;
         for guard in &chain.guards {
-            step.push(self.policy_expr(guard, table, &p, None, session, 0)?);
+            let part_mark = self.params.len();
+            let sql = self.policy_expr(guard, table, &p, None, session, 0)?;
+            if self.fold_policies && sql == "0" {
+                self.params.truncate(part_mark);
+                guard_false = true;
+            } else if self.fold_policies && (sql == "1" || guard_false) {
+                self.params.truncate(part_mark);
+            } else {
+                step.push(sql);
+            }
         }
-        let cte = format!(
-            "{c}(id, d) AS (SELECT {seed}, 1 UNION SELECT {parent}, {c}.d + 1 FROM {steps} AS {p} \
-             JOIN {c} ON {p}.id = {c}.id WHERE {})",
-            and(&step)
-        );
-        let base = chain
-            .base
-            .iter()
-            .map(|part| self.policy_expr(part, table, &a, None, session, 0))
-            .collect::<Result<Vec<_>, _>>()?;
+        if guard_false {
+            self.params.truncate(guards_mark);
+        }
+        let base_sql = if self.fold_policies {
+            self.policy_or_refs(&chain.base, table, &a, None, session, 0)?
+        } else {
+            let base = chain
+                .base
+                .iter()
+                .map(|part| self.policy_expr(part, table, &a, None, session, 0))
+                .collect::<Result<Vec<_>, _>>()?;
+            or(&base)
+        };
+        if self.fold_policies && base_sql == "0" {
+            self.params.truncate(mark);
+            return Ok("0".to_owned());
+        }
+        let cte = if guard_false {
+            // No recursive step can proceed; only the 1-hop seed row is reachable.
+            format!("{c}(id, d) AS (SELECT {seed}, 1)")
+        } else {
+            let steps = self.source(table)?;
+            format!(
+                "{c}(id, d) AS (SELECT {seed}, 1 UNION SELECT {parent}, {c}.d + 1 FROM {steps} AS {p} \
+                 JOIN {c} ON {p}.id = {c}.id WHERE {})",
+                and(&step)
+            )
+        };
+        let base_filter = if self.fold_policies && base_sql == "1" {
+            String::new()
+        } else {
+            format!(" AND {base_sql}")
+        };
         Ok(format!(
             "EXISTS (WITH RECURSIVE {cte} SELECT 1 FROM {} AS {a} JOIN {c} ON {a}.id = {c}.id \
-             WHERE ({a}._state & {STATE_DELETED}) = 0 AND {})",
+             WHERE ({a}._state & {STATE_DELETED}) = 0{base_filter})",
             self.source(table)?,
-            or(&base)
         ))
+    }
+
+    /// Compile a flattened, deduplicated, constant-folded conjunction of policy
+    /// terms. Even after a `"0"` short-circuits the result, remaining terms are
+    /// still visited (and their bound parameters truncated) so table
+    /// dependencies (`ctx.tables`), `session.used`, `unknown_identities`, and
+    /// validation errors stay invariant.
+    fn policy_and_folded(
+        &mut self,
+        parts: &[PolicyExpr],
+        table: &Table,
+        alias: &str,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let mut flat = Vec::with_capacity(parts.len());
+        for part in parts {
+            flatten_policy_and(part, &mut flat);
+        }
+        let unique = dedup_policy_refs(flat);
+        let mark = self.params.len();
+        let mut kept = Vec::with_capacity(unique.len());
+        let mut saw_false = false;
+        for part in unique {
+            let part_mark = self.params.len();
+            let sql = self.policy_expr(part, table, alias, outer, session, depth)?;
+            if sql == "0" {
+                self.params.truncate(part_mark);
+                saw_false = true;
+            } else if sql == "1" || saw_false {
+                self.params.truncate(part_mark);
+            } else {
+                kept.push(sql);
+            }
+        }
+        if saw_false {
+            self.params.truncate(mark);
+            return Ok("0".to_owned());
+        }
+        Ok(and(&kept))
+    }
+
+    fn policy_or_folded(
+        &mut self,
+        parts: &[PolicyExpr],
+        table: &Table,
+        alias: &str,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let mut flat = Vec::with_capacity(parts.len());
+        for part in parts {
+            flatten_policy_or(part, &mut flat);
+        }
+        self.policy_or_refs(&flat, table, alias, outer, session, depth)
+    }
+
+    /// Compile a deduplicated, leaf-factored, constant-folded disjunction of
+    /// policy terms.
+    ///
+    /// When the same subquery leaf (`Exists`, `ExistsRel`, `Inherits`,
+    /// `InheritsReferencing`, `InheritsFrom`) appears as a conjunct in two or
+    /// more disjuncts, `(E ∧ R1) ∨ (E ∧ R2) ∨ Other` is factored into
+    /// `(E ∧ (R1 ∨ R2)) ∨ Other` so SQLite compiles and executes `E` once.
+    fn policy_or_refs(
+        &mut self,
+        parts: &[&PolicyExpr],
+        table: &Table,
+        alias: &str,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let unique = dedup_policy_refs(parts.to_vec());
+        if unique.len() >= 2
+            && let Some(factor) = pick_common_subquery_factor(&unique)
+        {
+            let mut with_factor = Vec::new();
+            let mut without_factor = Vec::new();
+            for arm in &unique {
+                let mut conjuncts = Vec::new();
+                flatten_policy_and(arm, &mut conjuncts);
+                if conjuncts.contains(&factor) {
+                    let rest: Vec<PolicyExpr> = conjuncts
+                        .into_iter()
+                        .filter(|c| *c != factor)
+                        .cloned()
+                        .collect();
+                    let remainder = match rest.len() {
+                        0 => PolicyExpr::True,
+                        1 => rest.into_iter().next().expect("one"),
+                        _ => PolicyExpr::And(rest),
+                    };
+                    with_factor.push(remainder);
+                } else {
+                    without_factor.push(*arm);
+                }
+            }
+            let factored = PolicyExpr::And(vec![factor.clone(), PolicyExpr::Or(with_factor)]);
+            let mut combined = Vec::with_capacity(1 + without_factor.len());
+            combined.push(&factored);
+            combined.extend(without_factor);
+            return self.policy_or_refs(&combined, table, alias, outer, session, depth);
+        }
+
+        let mark = self.params.len();
+        let mut kept = Vec::with_capacity(unique.len());
+        let mut saw_true = false;
+        for part in unique {
+            let part_mark = self.params.len();
+            let sql = self.policy_expr(part, table, alias, outer, session, depth)?;
+            if sql == "1" {
+                self.params.truncate(part_mark);
+                saw_true = true;
+            } else if sql == "0" || saw_true {
+                self.params.truncate(part_mark);
+            } else {
+                kept.push(sql);
+            }
+        }
+        if saw_true {
+            self.params.truncate(mark);
+            return Ok("1".to_owned());
+        }
+        Ok(or(&kept))
     }
 
     // ---- relation IR ----------------------------------------------------
@@ -3789,6 +4088,178 @@ pub(crate) fn is_claim(path: &[String]) -> bool {
     path.len() >= 2 && path[0] == "claims"
 }
 
+fn resolve_claim(session: &Session, path: &[String], ty: Option<&ValueType>) -> Option<Value> {
+    let value = session.resolve(path);
+    match ty {
+        Some(ty) if is_claim(path) => value.and_then(|value| claim_as(ty, value)),
+        _ => value,
+    }
+}
+
+/// Exact comparison between a 64-bit signed integer and a finite IEEE 754 `f64`,
+/// matching SQLite's `sqlite3IntFloatCompare`.
+fn cmp_int_real(i: i64, r: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    debug_assert!(r.is_finite());
+    // Both -2^63 and +2^63 are exact in f64.
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if r < MIN_I64_F64 {
+        return Ordering::Greater;
+    }
+    if r >= TWO_POW_63 {
+        return Ordering::Less;
+    }
+    // Every finite f64 in [-2^63, 2^63) truncates into [i64::MIN, i64::MAX].
+    let trunc = r as i64;
+    match i.cmp(&trunc) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            // For |r| >= 2^52, f64 has no fractional bits, so r == trunc exactly.
+            if r.abs() >= 4_503_599_627_370_496.0 {
+                Ordering::Equal
+            } else {
+                let frac = r - (trunc as f64);
+                if frac > 0.0 {
+                    Ordering::Less
+                } else if frac < 0.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        }
+    }
+}
+
+/// Exact SQLite storage-class ordering on two non-NULL, non-NaN bound values
+/// (binary collation, no column affinity): Numeric (Integer|Real) < Text < Blob.
+fn sql_cmp_non_null(left: &Sql, right: &Sql) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let rank = |v: &Sql| -> u8 {
+        match v {
+            Sql::Null => 0,
+            Sql::Integer(_) | Sql::Real(_) => 1,
+            Sql::Text(_) => 2,
+            Sql::Blob(_) => 3,
+        }
+    };
+    match (left, right) {
+        (Sql::Integer(a), Sql::Integer(b)) => a.cmp(b),
+        (Sql::Real(a), Sql::Real(b)) => {
+            if *a < *b {
+                Ordering::Less
+            } else if *a > *b {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        (Sql::Integer(i), Sql::Real(r)) => cmp_int_real(*i, *r),
+        (Sql::Real(r), Sql::Integer(i)) => cmp_int_real(*i, *r).reverse(),
+        (Sql::Text(a), Sql::Text(b)) | (Sql::Blob(a), Sql::Blob(b)) => a.cmp(b),
+        (a, b) => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// Exact SQLite equality between two non-NULL, non-NaN bound parameters.
+fn sql_eq(left: &Sql, right: &Sql) -> bool {
+    sql_cmp_non_null(left, right) == std::cmp::Ordering::Equal
+}
+
+/// Evaluate `left op right` with Jazz / SQLite comparison semantics:
+/// `Eq` (`IS`) and `Ne` (`IS NOT`) treat NULL as a value; orderings are false
+/// against NULL.
+fn eval_sql_cmp(op: &CmpOp, left: &Sql, right: &Sql) -> bool {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Sql::Null, Sql::Null) => matches!(op, CmpOp::Eq),
+        (Sql::Null, _) | (_, Sql::Null) => matches!(op, CmpOp::Ne),
+        (l, r) => match (op, sql_cmp_non_null(l, r)) {
+            (CmpOp::Eq, Ordering::Equal) => true,
+            (CmpOp::Ne, ord) => ord != Ordering::Equal,
+            (CmpOp::Lt, Ordering::Less) => true,
+            (CmpOp::Le, Ordering::Less | Ordering::Equal) => true,
+            (CmpOp::Gt, Ordering::Greater) => true,
+            (CmpOp::Ge, Ordering::Greater | Ordering::Equal) => true,
+            _ => false,
+        },
+    }
+}
+
+fn flatten_policy_and<'p>(expr: &'p PolicyExpr, out: &mut Vec<&'p PolicyExpr>) {
+    match expr {
+        PolicyExpr::And(parts) => {
+            for part in parts {
+                flatten_policy_and(part, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn flatten_policy_or<'p>(expr: &'p PolicyExpr, out: &mut Vec<&'p PolicyExpr>) {
+    match expr {
+        PolicyExpr::Or(parts) => {
+            for part in parts {
+                flatten_policy_or(part, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn dedup_policy_refs(items: Vec<&PolicyExpr>) -> Vec<&PolicyExpr> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn is_subquery_policy_leaf(expr: &PolicyExpr) -> bool {
+    matches!(
+        expr,
+        PolicyExpr::Exists { .. }
+            | PolicyExpr::ExistsRel { .. }
+            | PolicyExpr::Inherits { .. }
+            | PolicyExpr::InheritsReferencing { .. }
+            | PolicyExpr::InheritsFrom { .. }
+    )
+}
+
+/// Choose a subquery policy leaf appearing as a conjunct in at least two
+/// distinct disjuncts of `arms`, picking the most frequent (ties broken by
+/// first appearance).
+fn pick_common_subquery_factor<'p>(arms: &[&'p PolicyExpr]) -> Option<&'p PolicyExpr> {
+    let mut counts: Vec<(&'p PolicyExpr, usize)> = Vec::new();
+    for arm in arms {
+        let mut conjuncts = Vec::new();
+        flatten_policy_and(arm, &mut conjuncts);
+        let unique = dedup_policy_refs(conjuncts);
+        for leaf in unique {
+            if !is_subquery_policy_leaf(leaf) {
+                continue;
+            }
+            if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| *seen == leaf) {
+                *count += 1;
+            } else {
+                counts.push((leaf, 1));
+            }
+        }
+    }
+    let mut best: Option<(&'p PolicyExpr, usize)> = None;
+    for (expr, count) in counts {
+        if count >= 2 && best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((expr, count));
+        }
+    }
+    best.map(|(expr, _)| expr)
+}
+
 /// Whether two values are the same SQLite value (so `I32(5)` and `U64(5)`
 /// are).
 fn same_sql(a: &Value, b: &Value) -> bool {
@@ -4221,11 +4692,29 @@ impl Ctx<'_> {
             return Ok(term);
         }
         if let Term::Sql(sql) = &term
-            && let Some((_, placeholder)) = self.pins.iter().find(|(pinned, _)| pinned == sql)
+            && let Some((_, placeholder, _)) = self.pins.iter().find(|(pinned, _, _)| pinned == sql)
         {
             return Ok(Term::Sql(placeholder.clone()));
         }
         Ok(term)
+    }
+
+    /// If `term` is a placeholder produced by [`Self::pinned_term`] for a
+    /// non-rebindable filter pin, return its bound [`Sql`] literal.
+    fn pinned_literal(&self, term: &Term) -> Option<Sql> {
+        if !self.pinning {
+            return None;
+        }
+        let Term::Sql(placeholder) = term else {
+            return None;
+        };
+        self.pins
+            .iter()
+            .find_map(|(_, pinned_placeholder, literal)| {
+                (pinned_placeholder == placeholder)
+                    .then(|| literal.clone())
+                    .flatten()
+            })
     }
 
     /// `body` with no pin in force: for operands that are a function's
@@ -5169,6 +5658,106 @@ mod tests {
                         .collect()
                 };
                 assert_eq!(values(&new), values(old), "{wrap} for account {account:?}");
+            }
+        }
+    }
+
+    /// Exhaustive differential check of `eval_sql_cmp` and `sql_eq` against
+    /// SQLite across every storage class, NULL, `-0.0`/`0.0`, and `i64`/`f64`
+    /// precision boundaries (`2^53`, `2^53 + 1`, `i64::MIN`, `i64::MAX`,
+    /// `±2^63`). White-box unit test: covers boundary combinations that
+    /// higher-level claim tests cannot enumerate exhaustively.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn eval_sql_cmp_matches_sqlite_exactly() {
+        use super::{CmpOp, Sql, eval_sql_cmp, sql_eq};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let samples = [
+            Sql::Null,
+            Sql::Integer(i64::MIN),
+            Sql::Integer(i64::MIN + 1),
+            Sql::Integer(-4),
+            Sql::Integer(-3),
+            Sql::Integer(-1),
+            Sql::Integer(0),
+            Sql::Integer(1),
+            Sql::Integer(3),
+            Sql::Integer(4),
+            Sql::Integer(1_i64 << 53),
+            Sql::Integer((1_i64 << 53) + 1),
+            Sql::Integer(9_223_372_036_854_774_784_i64),
+            Sql::Integer(i64::MAX),
+            Sql::Real(-1e30),
+            Sql::Real(-9_223_372_036_854_775_808.0),
+            Sql::Real(-3.5),
+            Sql::Real(-3.0),
+            Sql::Real(-0.0),
+            Sql::Real(0.0),
+            Sql::Real(3.0),
+            Sql::Real(3.5),
+            Sql::Real((1_i64 << 53) as f64),
+            Sql::Real(9_223_372_036_854_774_784.0),
+            Sql::Real(9_223_372_036_854_775_808.0),
+            Sql::Real(1e30),
+            Sql::Text(Vec::new()),
+            Sql::Text(b"0".to_vec()),
+            Sql::Text(b"10".to_vec()),
+            Sql::Text(b"2".to_vec()),
+            Sql::Text(b"admin".to_vec()),
+            Sql::Blob(Vec::new()),
+            Sql::Blob(vec![0]),
+            Sql::Blob(vec![1]),
+            Sql::Blob(b"admin".to_vec()),
+        ];
+        let to_rusqlite = |v: &Sql| -> rusqlite::types::Value {
+            match v {
+                Sql::Null => rusqlite::types::Value::Null,
+                Sql::Integer(i) => rusqlite::types::Value::Integer(*i),
+                Sql::Real(r) => rusqlite::types::Value::Real(*r),
+                Sql::Text(t) => {
+                    rusqlite::types::Value::Text(String::from_utf8(t.clone()).expect("utf8"))
+                }
+                Sql::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+            }
+        };
+        let ops = [
+            (CmpOp::Eq, "SELECT COALESCE((?1 IS ?2), 0)"),
+            (CmpOp::Ne, "SELECT COALESCE((?1 IS NOT ?2), 0)"),
+            (CmpOp::Lt, "SELECT COALESCE((?1 < ?2), 0)"),
+            (CmpOp::Le, "SELECT COALESCE((?1 <= ?2), 0)"),
+            (CmpOp::Gt, "SELECT COALESCE((?1 > ?2), 0)"),
+            (CmpOp::Ge, "SELECT COALESCE((?1 >= ?2), 0)"),
+        ];
+        for (op, sql) in &ops {
+            let mut stmt = conn.prepare(sql).unwrap();
+            for a in &samples {
+                for b in &samples {
+                    let expected: i64 = stmt
+                        .query_row([to_rusqlite(a), to_rusqlite(b)], |r| r.get(0))
+                        .unwrap();
+                    let actual = eval_sql_cmp(op, a, b);
+                    assert_eq!(actual, expected != 0, "{a:?} {op:?} {b:?}");
+                }
+            }
+        }
+        // Also verify SQLite `IN` semantics (non-null equality only).
+        let mut in_stmt = conn
+            .prepare("SELECT COALESCE((?1 IN (?2, ?3)), 0)")
+            .unwrap();
+        for a in &samples {
+            for b in [&Sql::Null, &Sql::Integer(3), &Sql::Text(b"admin".to_vec())] {
+                for c in [&Sql::Real(3.0), &Sql::Integer(0), &Sql::Null] {
+                    let expected: i64 = in_stmt
+                        .query_row([to_rusqlite(a), to_rusqlite(b), to_rusqlite(c)], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    let actual = !matches!(a, Sql::Null)
+                        && [b, c]
+                            .into_iter()
+                            .any(|opt| !matches!(opt, Sql::Null) && sql_eq(a, opt));
+                    assert_eq!(actual, expected != 0, "{a:?} IN ({b:?}, {c:?})");
+                }
             }
         }
     }
