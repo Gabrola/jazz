@@ -164,6 +164,39 @@ impl EmbeddedServer {
         Ok(peer)
     }
 
+    /// Open a direct in-process backend bridge pinned to `bundle_hex`.
+    pub async fn open_backend_bridge(
+        &self,
+        bundle_hex: &str,
+    ) -> Result<
+        (
+            crate::runtime::BackendBridgeHandle,
+            tokio::sync::mpsc::UnboundedReceiver<crate::runtime::BackendSubEvent>,
+        ),
+        String,
+    > {
+        let bundle = jazz::catalogue::BundleId::from_hex(bundle_hex)
+            .ok_or_else(|| format!("invalid bundle id: {bundle_hex}"))?;
+        let index = self
+            .built
+            .state
+            .catalogue_store
+            .index()
+            .map_err(|error| format!("read catalogue index: {error}"))?;
+        let schema_hash = index
+            .published_bundles()
+            .iter()
+            .find(|entry| entry.id == bundle)
+            .map(|entry| entry.schema)
+            .ok_or_else(|| format!("bundle {bundle_hex} is not published on this core"))?;
+        let runtime = self
+            .built
+            .state
+            .runtime()
+            .ok_or_else(|| "server runtime is not running".to_owned())?;
+        runtime.open_backend_bridge(bundle, schema_hash).await
+    }
+
     /// Stop serving and close storage. Open sessions are closed first.
     pub async fn shutdown(&self) -> ShutdownPhase {
         self.built.shutdown().await

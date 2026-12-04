@@ -672,22 +672,33 @@ fn verify_self_signed_until(
 
 /// The account-bound device-account author `proof` proves `claimed_author` is,
 /// and until when (Unix seconds).
-fn verify_device_account(
-    proof: &SelfSignedProof,
+pub fn verify_device_account_proof(
+    token: &str,
+    app_id: &str,
+    founding: Option<&str>,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    let (author, expires_at) = verify_self_signed_until(
-        &proof.token,
-        &proof.app_id,
-        proof.founding.as_deref(),
-        claimed_author,
-    )?;
+    let (author, expires_at) = verify_self_signed_until(token, app_id, founding, claimed_author)?;
     if author.principal_parts().0 != AuthorSubject::DEVICE_ACCOUNT_ISSUER
         || author.account_id().is_none()
     {
         return Err("session admission requires an account-bound device-account proof".into());
     }
     Ok((author, expires_at))
+}
+
+/// The account-bound device-account author `proof` proves `claimed_author` is,
+/// and until when (Unix seconds).
+fn verify_device_account(
+    proof: &SelfSignedProof,
+    claimed_author: &str,
+) -> HostResult<(AuthorSubject, u64)> {
+    verify_device_account_proof(
+        &proof.token,
+        &proof.app_id,
+        proof.founding.as_deref(),
+        claimed_author,
+    )
 }
 
 /// The identity `config` opens with under `how`, checked; and whether the

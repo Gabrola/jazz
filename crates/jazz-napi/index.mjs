@@ -19,6 +19,7 @@ export const {
   generate,
   generateForDir,
   JazzCore,
+  JazzCoreBackendBridge,
   JazzCoreSocket,
   JazzServer,
   loadAppArtifact,

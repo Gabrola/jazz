@@ -14,11 +14,18 @@
 
 #[cfg(feature = "native")]
 pub mod auth_admission;
+#[cfg(feature = "native")]
+mod backend_bridge;
 mod core;
 #[cfg(feature = "native")]
 mod host;
 mod thin;
 
+#[cfg(feature = "native")]
+pub use backend_bridge::{
+    BackendAdviceAction, BackendAuth, BackendBridgeHandle, BackendBridgeId, BackendError,
+    BackendOp, BackendReply, BackendSubEvent,
+};
 pub use core::ServerCore;
 #[cfg(feature = "native")]
 pub use host::*;
@@ -463,6 +470,9 @@ struct Owner<
     sheds: EgressSheds,
     /// Thin client connections (SPEC 8.14), which are not sync sessions.
     thin: HashMap<ServerSession, thin::ThinSession<C>>,
+    /// Direct in-process backend bridges for embedded `JazzCore` hosts.
+    #[cfg(feature = "native")]
+    backend_bridges: HashMap<BackendBridgeId, backend_bridge::BackendBridgeSession<C>>,
     /// The tick in progress's time slice, shared with every session's queues.
     slice: Rc<TickSlice>,
     catalogue: Catalogue,
@@ -1161,6 +1171,9 @@ struct Catalogue {
     schemas: BTreeMap<SchemaVersionId, JazzSchema>,
     /// Every admitted lens, keyed by target schema.
     incoming: BTreeMap<SchemaVersionId, Vec<MigrationLens>>,
+    /// Structural schema hash -> admitted version id.
+    #[cfg(feature = "native")]
+    hash_to_version: HashMap<jazz::tools::public_schema::SchemaHash, SchemaVersionId>,
 }
 
 impl Catalogue {
@@ -1172,6 +1185,8 @@ impl Catalogue {
         for schema in &rows.schemas {
             if let Some(version) = schema.version {
                 catalogue.schemas.insert(version, compile(&schema.schema)?);
+                #[cfg(feature = "native")]
+                catalogue.hash_to_version.insert(schema.hash, version);
             }
         }
         for lens in &rows.lenses {
@@ -1212,6 +1227,14 @@ impl Catalogue {
     fn lenses_for(&self, schema: SchemaVersionId) -> Vec<MigrationLens> {
         self.incoming.get(&schema).cloned().unwrap_or_default()
     }
+
+    #[cfg(feature = "native")]
+    fn version_for_hash(
+        &self,
+        hash: &jazz::tools::public_schema::SchemaHash,
+    ) -> Option<SchemaVersionId> {
+        self.hash_to_version.get(hash).copied()
+    }
 }
 
 fn config(schema: JazzSchema) -> DbConfig {
@@ -1251,7 +1274,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     #[cfg(all(test, feature = "native"))]
     fn assert_holds_nothing(&self, after: &str) {
         let held = self.db.held_for_test();
-        let thin = self.open_thin_transactions();
+        let thin = self.open_thin_transactions() + self.open_backend_transactions();
         let allowed =
             held.open_batches == thin && (thin > 0 || (!held.overlay && !held.sqlite_transaction));
         if !allowed {
@@ -1429,6 +1452,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             db,
             sessions: HashMap::new(),
             thin: HashMap::new(),
+            #[cfg(feature = "native")]
+            backend_bridges: HashMap::new(),
             limits: egress_limits(),
             sheds: EgressSheds::default(),
             slice: Rc::default(),
@@ -1614,6 +1639,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             self.db.disconnect_subscriber(session.subscriber);
         }
         self.thin.clear();
+        #[cfg(feature = "native")]
+        for (_, bridge) in self.backend_bridges.drain() {
+            bridge.release(&self.db);
+        }
     }
 
     /// Whether a new sync session may open now ([`ReconnectPacer`]): a
@@ -1827,6 +1856,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
         self.retry_parked_thin();
         #[cfg(feature = "native")]
+        self.retry_parked_backend();
+        #[cfg(feature = "native")]
         if let Some(runner) = &self.chunk_io {
             runner.pump(self);
         }
@@ -1872,6 +1903,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             self.close_session(id);
         }
         self.pump_thin();
+        #[cfg(feature = "native")]
+        self.pump_backend();
         self.shed_egress();
     }
 

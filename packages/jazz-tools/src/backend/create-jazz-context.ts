@@ -68,6 +68,8 @@ export type BackendContextConfig = Omit<AppContext, "schema" | "driver"> & {
    * link can only act as itself.
    */
   bundle?: string;
+  /** @internal Custom runtime factory (e.g. direct embedded `JazzCoreBackendBridge`). */
+  createRuntime?: (schema: WasmSchema) => FlushableRuntime;
 } & BackendContextSchemaConfig;
 
 /**
@@ -82,7 +84,11 @@ export interface BackendNodeClock {
   closed(highWater: bigint): void;
 }
 
-type FlushableRuntime = Runtime & { flush?: () => void };
+type FlushableRuntime = Runtime & {
+  flush?: () => void;
+  tableIdentity?: (table: string) => string;
+  admitLocalFirstSession?: (session: Session, token: string, appId: string) => void;
+};
 
 /** The environment a backend context opens the app in when its config names none. */
 export const DEFAULT_ENVIRONMENT = "dev";
@@ -210,8 +216,10 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
   encryptionFor(db: Db): Encryption | undefined {
     const { app } = this.config;
     const runtime = this.runtime;
-    if (app && runtime instanceof NativeRuntimeAdapter && declaresEncryption(app)) {
-      return keylessEncryption(db, resolveSchemaSource(app), runtime);
+    if (app && runtime && typeof runtime.tableIdentity === "function" && declaresEncryption(app)) {
+      return keylessEncryption(db, resolveSchemaSource(app), {
+        tableIdentity: (table) => runtime.tableIdentity!(table),
+      });
     }
   }
 
@@ -219,7 +227,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     this.assertOpen();
     const proof = verifiedLocalFirstRequestProof(session);
     if (!proof) return;
-    if (proof.appId !== this.config.appId || !(this.runtime instanceof NativeRuntimeAdapter)) {
+    if (
+      proof.appId !== this.config.appId ||
+      !this.runtime ||
+      typeof this.runtime.admitLocalFirstSession !== "function"
+    ) {
       throw new Error("Device account request proof does not match the backend runtime");
     }
     this.runtime.admitLocalFirstSession(session, proof.token, proof.audience ?? this.config.appId);
@@ -257,35 +269,37 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       this.nodeIdentity ??
       deterministicBytes(`${this.config.appId}:${env}:${this.nodeIdentityScope}:node`);
     const persistent = this.config.driver.type === "persistent";
-    this.runtime = new NativeRuntimeAdapter(
-      backendNative().Db,
-      schema,
-      persistent ? systemNode : (this.nodeClock?.node.slice() ?? randomNodeUuidBytes()),
-      authorBytesForSession({ issuer: "https://jazz.invalid", user_id: "backend-open" }),
-      1,
-      true,
-      {
-        ...(this.config.driver.type === "persistent"
-          ? { persistentPath: this.config.driver.dataPath }
-          : {}),
-        readAuthorizationHost: "trusted-serving",
-        backendMode: true,
-        systemNode,
-        webSocket: this.config.webSocket,
-        slowQueryLog: {
-          appId: this.config.appId,
-          thresholdMs: this.config.slowQueryThresholdMs,
-        },
-        subscriptionBacklogRows: this.config.subscriptionBacklogRows,
-        migrations,
-        plainEntries: this.config.app
-          ? declaredEntries(resolveSchemaSource(this.config.app))
-          : undefined,
-        keyless: this.config.app
-          ? keylessBackend(this.config.app, this.config.appId, env)
-          : undefined,
-      },
-    );
+    this.runtime = this.config.createRuntime
+      ? this.config.createRuntime(schema)
+      : new NativeRuntimeAdapter(
+          backendNative().Db,
+          schema,
+          persistent ? systemNode : (this.nodeClock?.node.slice() ?? randomNodeUuidBytes()),
+          authorBytesForSession({ issuer: "https://jazz.invalid", user_id: "backend-open" }),
+          1,
+          true,
+          {
+            ...(this.config.driver.type === "persistent"
+              ? { persistentPath: this.config.driver.dataPath }
+              : {}),
+            readAuthorizationHost: "trusted-serving",
+            backendMode: true,
+            systemNode,
+            webSocket: this.config.webSocket,
+            slowQueryLog: {
+              appId: this.config.appId,
+              thresholdMs: this.config.slowQueryThresholdMs,
+            },
+            subscriptionBacklogRows: this.config.subscriptionBacklogRows,
+            migrations,
+            plainEntries: this.config.app
+              ? declaredEntries(resolveSchemaSource(this.config.app))
+              : undefined,
+            keyless: this.config.app
+              ? keylessBackend(this.config.app, this.config.appId, env)
+              : undefined,
+          },
+        );
 
     if (this.nodeClock?.initialHighWater !== undefined) {
       if (!(this.runtime instanceof NativeRuntimeAdapter))
@@ -418,7 +432,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     signal?.addEventListener("abort", release, { once: true });
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
-      if (this.runtime instanceof NativeRuntimeAdapter) {
+      if (this.runtime?.waitForPendingWrites) {
         await this.runtime.waitForPendingWrites("global");
       }
       // Success keeps the fence until shutdown; failure restores the live source.
@@ -468,6 +482,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
 
   enableBackendSync(client: JazzClient): void {
     this.assertOpen();
+    if (this.config.createRuntime) return;
     if (!this.config.serverUrl) return;
     if (!this.config.backendSecret) {
       throw new Error(

@@ -831,7 +831,7 @@ type AuxiliaryRelayTrace = {
   storageError?: "unavailable" | "locator-conflict" | "integrity" | "backend";
 };
 
-type RuntimeSession = {
+export type RuntimeSession = {
   account_id?: string;
   issuer: string;
   user_id: string;
@@ -5832,7 +5832,7 @@ function largeValueWriteHasIncompatibleIdentity(
   }
 }
 
-function rejectAttributedBranchWrite(
+export function rejectAttributedBranchWrite(
   attribution: Uint8Array | undefined,
   branchView: EncodedBranchView | undefined,
 ): void {
@@ -5841,7 +5841,7 @@ function rejectAttributedBranchWrite(
   }
 }
 
-function sessionFromWriteContext(writeContext?: string | null): RuntimeSession | null {
+export function sessionFromWriteContext(writeContext?: string | null): RuntimeSession | null {
   if (!writeContext) return null;
   try {
     const parsed = JSON.parse(writeContext) as {
@@ -6103,7 +6103,7 @@ function parsedAccountId(value: unknown): string | undefined {
   return value;
 }
 
-function readSession(sessionJson?: string | null): RuntimeSession | null {
+export function readSession(sessionJson?: string | null): RuntimeSession | null {
   if (sessionJson == null) return null;
   const parsed = JSON.parse(sessionJson) as {
     account_id?: unknown;

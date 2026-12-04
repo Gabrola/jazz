@@ -49,6 +49,15 @@ pub(super) enum Job {
     Contains(SchemaVersionId, MigrationLensId, JobReply<(bool, bool)>),
     Receive(ServerSession, Vec<AbiBytes>, WireIngress),
     Thin(ServerSession, jazz::thin::ThinRequest, ThinIngress),
+    OpenBackendBridge(
+        BackendBridgeId,
+        jazz::catalogue::BundleId,
+        jazz::tools::public_schema::SchemaHash,
+        tokio_mpsc::UnboundedSender<BackendSubEvent>,
+        JobReply<Arc<HashMap<String, String>>>,
+    ),
+    BackendOp(BackendBridgeId, BackendOp, backend_bridge::BackendOpReply),
+    CloseBackendBridge(BackendBridgeId, Option<oneshot::Sender<()>>),
     Close(ServerSession),
     ChunkIo(jazz::chunk_store::ChunkIoDone),
     ChunkFetch(jazz::chunk_store::ChunkIoDone),
@@ -139,6 +148,16 @@ impl Job {
             }
             Self::Receive(session, frames, ingress) => owner.receive(session, frames, ingress),
             Self::Thin(session, request, ingress) => owner.thin_request(session, request, ingress),
+            Self::OpenBackendBridge(id, bundle, schema_hash, events, reply) => {
+                let _ = reply.send(owner.open_backend_bridge(id, bundle, schema_hash, events));
+            }
+            Self::BackendOp(id, op, reply) => owner.backend_op(id, op, reply),
+            Self::CloseBackendBridge(id, reply) => {
+                owner.close_backend_bridge(id);
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
+            }
             Self::Close(session) => owner.close_session(session),
             Self::ChunkIo(done) => owner.finish_chunk_io(done),
             Self::ChunkFetch(done) => owner.finish_chunk_fetches(done),
@@ -1760,6 +1779,29 @@ impl ServerRuntimeHandle {
         self.dispatch(Job::Thin(session, request, ingress))
     }
 
+    /// Open a direct in-process backend bridge pinned to `bundle` / `schema_hash`.
+    pub async fn open_backend_bridge(
+        &self,
+        bundle: jazz::catalogue::BundleId,
+        schema_hash: jazz::tools::public_schema::SchemaHash,
+    ) -> Result<
+        (
+            BackendBridgeHandle,
+            tokio_mpsc::UnboundedReceiver<BackendSubEvent>,
+        ),
+        String,
+    > {
+        let id = BackendBridgeId(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
+        let (events_tx, events_rx) = tokio_mpsc::unbounded_channel();
+        let table_identities = self
+            .request(|reply| Job::OpenBackendBridge(id, bundle, schema_hash, events_tx, reply))
+            .await?;
+        Ok((
+            BackendBridgeHandle::new(id, self.clone(), table_identities),
+            events_rx,
+        ))
+    }
+
     /// Count `bytes` against `session`'s egress budget as if they were
     /// queued and never drained, to test output near the budget.
     #[cfg(test)]
@@ -1997,7 +2039,7 @@ impl ServerRuntimeHandle {
             .map_err(|_| "server runtime session lock poisoned".to_owned())
     }
 
-    fn dispatch(&self, job: Job) -> Result<(), String> {
+    pub(super) fn dispatch(&self, job: Job) -> Result<(), String> {
         self.inner.store.send(Work::Owner(job))
     }
 

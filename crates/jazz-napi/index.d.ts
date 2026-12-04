@@ -59,8 +59,52 @@ export declare class JazzCore {
    * this event loop, which synchronous work can hold for seconds.
    */
   openInProcessSocket(onEvent: (err: Error | null, event: JazzCoreSocketEvent) => void): JazzCoreSocket
+  /**
+   * Open a direct in-process backend bridge pinned to `bundle`, bypassing
+   * the synthetic WebSocket loop and duplicate in-memory replica for
+   * embedded `createJazz({ store: sqlite() | memory() })`.
+   */
+  openBackendBridge(bundle: string, onEvent: (err: Error | null, event: JazzCoreBackendSubEvent) => void): Promise<JazzCoreBackendBridge>
   /** Close every session and the storage. */
   close(): Promise<void>
+}
+
+/**
+ * Direct non-wire in-process handle onto an embedded [`JazzCore`]'s
+ * authoritative `Owner.db`. Every method enqueues synchronously onto the
+ * store thread's FIFO channel before returning its reply Promise.
+ */
+export declare class JazzCoreBackendBridge {
+  /**
+   * Admit a cryptographically verified device-account proof for `forReqUser`
+   * / `withAttribution` calls on this bridge.
+   */
+  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): void
+  query(query: Uint8Array, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  subscribe(subscription: number, query: Uint8Array, optionsJson: string, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  unsubscribe(subscription: number): Promise<JazzCoreBackendResult>
+  insert(table: string, cells: Uint8Array, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  update(table: string, row: Uint8Array, patch: Uint8Array, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  upsert(table: string, row: Uint8Array, cells: Uint8Array, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  deleteRow(table: string, row: Uint8Array, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  restore(table: string, row: Uint8Array, cells: Uint8Array | undefined | null, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  updateLargeValues(table: string, row: Uint8Array, patch: Uint8Array, mutationsJson: string, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  beginTransaction(transaction: string, kind: string, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  commitTransaction(transaction: string): Promise<JazzCoreBackendResult>
+  rollbackTransaction(transaction: string): Promise<JazzCoreBackendResult>
+  captureSnapshot(): Promise<JazzCoreBackendResult>
+  beginStream(stream: number, table: string, row: Uint8Array, cells: Uint8Array, column: string, mutation: string, optionsJson: string, transaction?: string | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  streamChunk(stream: number, chunk: Uint8Array): Promise<JazzCoreBackendResult>
+  finishStream(stream: number): Promise<JazzCoreBackendResult>
+  abortStream(stream: number): Promise<JazzCoreBackendResult>
+  explainReadClauses(table: string, rows: Array<Uint8Array>, author: Uint8Array, claims?: any | undefined | null): Promise<JazzCoreBackendResult>
+  permissionAdvice(kind: string, table: string, row?: Uint8Array | undefined | null, cells?: Uint8Array | undefined | null, auth?: JazzCoreBackendAuth | undefined | null): Promise<JazzCoreBackendResult>
+  tableIdentity(table: string): string
+  /**
+   * Close the bridge behind all already-enqueued ops, releasing all open
+   * transactions, streams, and subscriptions on the store thread.
+   */
+  close(): Promise<undefined>
 }
 
 /** The host's handle on one session. */
@@ -717,6 +761,46 @@ export interface InsertOptions {
   branch?: JsonValue
   updatedAtMs?: number
   addCreatorAsMember?: boolean
+}
+
+/** Identity/claims scope passed from TypeScript to [`JazzCoreBackendBridge`]. */
+export interface JazzCoreBackendAuth {
+  /** `"system"`, `"session"`, or `"attribution"`. */
+  kind: string
+  /** Canonical UTF-8 JSON bytes of the author subject (for `"session"` / `"attribution"`). */
+  author?: Uint8Array
+  /** Provider claims JSON object (for `"session"`). */
+  claims?: any
+}
+
+/** Reply returned by every [`JazzCoreBackendBridge`] operation. */
+export interface JazzCoreBackendResult {
+  errorCode?: string
+  errorReason?: string
+  errorMessage?: string
+  rows?: Buffer
+  relation?: boolean
+  rowId?: Buffer
+  seq?: number
+  snapshot?: Buffer
+  explainedClauses?: number
+  explainedRows?: Array<ExplainedReadRow>
+  advice?: string
+}
+
+/** Subscription event delivered over the single multiplexed callback. */
+export interface JazzCoreBackendSubEvent {
+  subscription: number
+  /** `"delta"`, `"closed"`, or `"rejected"`. */
+  kind: string
+  delta?: Buffer
+  reset?: boolean
+  coalesced?: boolean
+  settled?: boolean
+  tier?: string
+  unreadable?: string
+  code?: string
+  detail?: string
 }
 
 export interface JazzCoreResponse {

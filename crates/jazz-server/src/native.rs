@@ -7,6 +7,10 @@ use crate::{
 };
 
 pub use middleware::AuthConfig;
+pub use runtime::{
+    BackendAdviceAction, BackendAuth, BackendBridgeHandle, BackendBridgeId, BackendError,
+    BackendOp, BackendReply, BackendSubEvent,
+};
 pub use server::{
     BlobStore, BuiltServer, IdentityOpen, PreparedServer, RecordedIdentity, ServerBuilder,
     ServerState, ShutdownController, ShutdownPhase, StorageBackend, StoreIdentity,

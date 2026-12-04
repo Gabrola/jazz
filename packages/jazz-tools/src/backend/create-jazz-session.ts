@@ -35,6 +35,7 @@ import {
 } from "../dev/codegen-napi.js";
 import { mergePermissionsIntoWasmSchema } from "../schema-permissions.js";
 import { serializeRuntimeSchema } from "../drivers/schema-wire.js";
+import type { WasmSchema } from "../drivers/types.js";
 import { authorBytesForSession } from "../runtime/author-id.js";
 import { JazzClient as RuntimeClient } from "../runtime/client.js";
 import { resolveClientInternalSessionSync } from "../runtime/client-session.js";
@@ -63,6 +64,8 @@ import {
   type BackendNodeClock,
   type BackendSchemaInput,
 } from "./create-jazz-context.js";
+import { EmbeddedBackendRuntime } from "./embedded-backend-runtime.js";
+import type { JazzCoreBackendBridge, JazzCoreBackendSubEvent } from "jazz-napi";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
@@ -79,6 +82,7 @@ export type JazzClientConfig = Omit<
   | "webSocket"
   | "appId"
   | "localFirstFounding"
+  | "createRuntime"
 > & {
   /** Leave out to act as a browser client, scoped by `serverUrl`. */
   appId?: string;
@@ -851,4 +855,128 @@ export function backendDbAttributedTo(client: JazzClient, session: Session): Db 
   const scope = sessionScopes.get(client);
   if (!scope) throw new Error("Session scopes require a backend account");
   return scope(session, true);
+}
+
+/** @internal Config for `createJazz`'s direct in-process embedded backend session. */
+export interface OpenEmbeddedBackendSessionConfig {
+  appId: string;
+  env?: string;
+  app: BackendSchemaInput;
+  permissions: NonNullable<BackendContextConfig["permissions"]>;
+  serverUrl: string;
+  backendSecret: string;
+  bundle: string;
+  openBridge: (
+    bundle: string,
+    onEvent: (error: Error | null, event: JazzCoreBackendSubEvent) => void,
+  ) => Promise<JazzCoreBackendBridge>;
+}
+
+const NIL_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Open `createJazz`'s own backend session directly against an embedded core's
+ * authoritative `Owner.db` via {@link JazzCoreBackendBridge}, skipping the
+ * duplicate in-memory replica `NapiDb` and synthetic in-process WebSocket.
+ */
+export async function openEmbeddedBackendSession(
+  config: OpenEmbeddedBackendSessionConfig,
+): Promise<{ client: JazzClient; close(): Promise<void> }> {
+  let runtime: EmbeddedBackendRuntime | undefined;
+  const bufferedEvents: JazzCoreBackendSubEvent[] = [];
+  const bridge = await config.openBridge(config.bundle, (error, event) => {
+    if (error) return;
+    if (runtime) {
+      runtime.handleSubscriptionEvent(event);
+    } else {
+      bufferedEvents.push(event);
+    }
+  });
+
+  const nodeId = randomUUID();
+  let context: JazzContext;
+  let db: Db;
+  let client: SharedJazzClient;
+  try {
+    context = new JazzContext(
+      {
+        appId: config.appId,
+        env: config.env,
+        app: config.app,
+        permissions: config.permissions,
+        serverUrl: config.serverUrl,
+        backendSecret: config.backendSecret,
+        bundle: config.bundle,
+        driver: { type: "memory" },
+        createRuntime: (schema: WasmSchema) => {
+          const created = new EmbeddedBackendRuntime(
+            bridge,
+            schema,
+            declaredEntries(resolveSchemaSource(config.app)),
+          );
+          runtime = created;
+          for (const event of bufferedEvents.splice(0)) {
+            created.handleSubscriptionEvent(event);
+          }
+          return created;
+        },
+      } as BackendContextConfig,
+      uuidBytes(nodeId),
+    );
+    db = context.openBackendAccount({
+      issuer: "urn:jazz:system",
+      user_id: nodeId,
+      account_id: NIL_ACCOUNT_ID,
+      claims: {},
+      authMode: "external",
+    });
+    client = await createJazzClientFromDb(db);
+  } catch (error) {
+    if (runtime) {
+      await context!.shutdown().catch(() => undefined);
+    } else {
+      await bridge.close().catch(() => undefined);
+    }
+    throw error;
+  }
+
+  let closed = false;
+  const assertActive = () => {
+    if (closed) throw new Error("Backend client is closed");
+  };
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = async (options?: { waitForSync?: boolean }) => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      await client.shutdown(options);
+      closed = true;
+      await context.shutdown();
+    })();
+    return shutdownPromise;
+  };
+
+  const backendClient = attachSubscriptionStore(
+    {
+      db,
+      flush() {
+        assertActive();
+        context.flush();
+      },
+      forUser: notTrusted("on the main backend, use jazz.forReqUser(request)"),
+      get session(): PublicSession | null {
+        return client.session;
+      },
+      shutdown,
+    },
+    getSubscriptionStore(client),
+  );
+  liveWork.set(backendClient, () => context.holdsLiveWork());
+  sessionScopes.set(backendClient, (session, attribution) => {
+    assertActive();
+    return attribution ? context.withAttributionForSession(session) : context.forSession(session);
+  });
+  return {
+    client: backendClient,
+    close: () => shutdown(),
+  };
 }

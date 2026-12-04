@@ -4,12 +4,16 @@
 //! [`JazzCore::handle`] and each socket it upgraded to
 //! [`JazzCore::open_socket`]. Nothing listens on a port.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use jazz::ids::AuthorSubject;
 use jazz::tools::AppId;
 use jazz_server::{
-    AuthConfig, BlobStore, EmbeddedOutgoing, EmbeddedServer, ServerBuilder, StorageBackend,
+    AuthConfig, BackendAdviceAction, BackendAuth, BackendBridgeHandle, BackendError, BackendOp,
+    BackendReply, BackendSubEvent, BlobStore, EmbeddedOutgoing, EmbeddedServer, ServerBuilder,
+    StorageBackend,
 };
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -254,6 +258,98 @@ impl JazzCore {
         })
     }
 
+    /// Open a direct in-process backend bridge pinned to `bundle`, bypassing
+    /// the synthetic WebSocket loop and duplicate in-memory replica for
+    /// embedded `createJazz({ store: sqlite() | memory() })`.
+    #[napi(
+        js_name = "openBackendBridge",
+        ts_args_type = "bundle: string, onEvent: (err: Error | null, event: JazzCoreBackendSubEvent) => void",
+        ts_return_type = "Promise<JazzCoreBackendBridge>"
+    )]
+    pub fn open_backend_bridge<'env>(
+        &self,
+        env: &'env Env,
+        bundle: String,
+        on_event: Function<'_, JazzCoreBackendSubEvent, ()>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendBridge>> {
+        let callback: ThreadsafeFunction<
+            JazzCoreBackendSubEvent,
+            (),
+            JazzCoreBackendSubEvent,
+            Status,
+            true,
+        > = on_event
+            .build_threadsafe_function::<JazzCoreBackendSubEvent>()
+            .callee_handled::<true>()
+            .build()?;
+        let server = Arc::clone(&self.server);
+        env.spawn_future(async move {
+            let (handle, mut events_rx) = server
+                .open_backend_bridge(&bundle)
+                .await
+                .map_err(napi::Error::from_reason)?;
+            server.runtime().spawn(async move {
+                while let Some(event) = events_rx.recv().await {
+                    let js_event = match event {
+                        BackendSubEvent::Delta {
+                            subscription,
+                            delta,
+                            reset,
+                            coalesced,
+                            settled,
+                            tier,
+                            unreadable,
+                        } => JazzCoreBackendSubEvent {
+                            subscription: subscription as f64,
+                            kind: "delta".to_owned(),
+                            delta: Some(delta.into()),
+                            reset: Some(reset),
+                            coalesced: Some(coalesced),
+                            settled: Some(settled),
+                            tier: Some(tier),
+                            unreadable,
+                            code: None,
+                            detail: None,
+                        },
+                        BackendSubEvent::Closed { subscription } => JazzCoreBackendSubEvent {
+                            subscription: subscription as f64,
+                            kind: "closed".to_owned(),
+                            delta: None,
+                            reset: None,
+                            coalesced: None,
+                            settled: None,
+                            tier: None,
+                            unreadable: None,
+                            code: None,
+                            detail: None,
+                        },
+                        BackendSubEvent::Rejected {
+                            subscription,
+                            code,
+                            detail,
+                        } => JazzCoreBackendSubEvent {
+                            subscription: subscription as f64,
+                            kind: "rejected".to_owned(),
+                            delta: None,
+                            reset: None,
+                            coalesced: None,
+                            settled: None,
+                            tier: None,
+                            unreadable: None,
+                            code: Some(code),
+                            detail: Some(detail),
+                        },
+                    };
+                    callback.call(Ok(js_event), ThreadsafeFunctionCallMode::NonBlocking);
+                }
+            });
+            Ok(JazzCoreBackendBridge {
+                handle,
+                admitted_local_first: Mutex::new(HashMap::new()),
+            })
+        })
+    }
+
     /// Close every session and the storage.
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
@@ -304,6 +400,684 @@ impl JazzCoreSocket {
             peer.close();
         }
     }
+}
+
+/// Identity/claims scope passed from TypeScript to [`JazzCoreBackendBridge`].
+#[napi(object)]
+pub struct JazzCoreBackendAuth {
+    /// `"system"`, `"session"`, or `"attribution"`.
+    pub kind: String,
+    /// Canonical UTF-8 JSON bytes of the author subject (for `"session"` / `"attribution"`).
+    pub author: Option<Uint8Array>,
+    /// Provider claims JSON object (for `"session"`).
+    pub claims: Option<serde_json::Value>,
+}
+
+/// Reply returned by every [`JazzCoreBackendBridge`] operation.
+#[napi(object)]
+pub struct JazzCoreBackendResult {
+    pub error_code: Option<String>,
+    pub error_reason: Option<String>,
+    pub error_message: Option<String>,
+    pub rows: Option<Buffer>,
+    pub relation: Option<bool>,
+    pub row_id: Option<Buffer>,
+    pub seq: Option<f64>,
+    pub snapshot: Option<Buffer>,
+    pub explained_clauses: Option<u32>,
+    pub explained_rows: Option<Vec<crate::ExplainedReadRow>>,
+    pub advice: Option<String>,
+}
+
+impl JazzCoreBackendResult {
+    fn empty() -> Self {
+        Self {
+            error_code: None,
+            error_reason: None,
+            error_message: None,
+            rows: None,
+            relation: None,
+            row_id: None,
+            seq: None,
+            snapshot: None,
+            explained_clauses: None,
+            explained_rows: None,
+            advice: None,
+        }
+    }
+
+    fn from_outcome(outcome: std::result::Result<BackendReply, BackendError>) -> Self {
+        match outcome {
+            Ok(BackendReply::Ok) => Self::empty(),
+            Ok(BackendReply::Rows { rows, relation }) => Self {
+                rows: Some(rows.into()),
+                relation: Some(relation),
+                ..Self::empty()
+            },
+            Ok(BackendReply::Written { row, seq }) => Self {
+                row_id: Some(row.to_vec().into()),
+                seq: Some(seq as f64),
+                ..Self::empty()
+            },
+            Ok(BackendReply::Snapshot { snapshot }) => Self {
+                snapshot: Some(snapshot.into()),
+                ..Self::empty()
+            },
+            Ok(BackendReply::Explained { clauses, rows }) => Self {
+                explained_clauses: Some(clauses as u32),
+                explained_rows: Some(
+                    rows.into_iter()
+                        .map(|(id, holds)| crate::ExplainedReadRow {
+                            id: format_uuid_bytes(&id),
+                            holds,
+                        })
+                        .collect(),
+                ),
+                ..Self::empty()
+            },
+            Ok(BackendReply::Advice { advice }) => Self {
+                advice: Some(advice.to_owned()),
+                ..Self::empty()
+            },
+            Err(error) => Self {
+                error_code: Some(error.code),
+                error_reason: error.reason,
+                error_message: Some(error.message),
+                ..Self::empty()
+            },
+        }
+    }
+
+    fn closed() -> Self {
+        Self {
+            error_code: Some("Closed".to_owned()),
+            error_message: Some("Jazz backend bridge is closed".to_owned()),
+            ..Self::empty()
+        }
+    }
+}
+
+/// Subscription event delivered over the single multiplexed callback.
+#[napi(object)]
+pub struct JazzCoreBackendSubEvent {
+    pub subscription: f64,
+    /// `"delta"`, `"closed"`, or `"rejected"`.
+    pub kind: String,
+    pub delta: Option<Buffer>,
+    pub reset: Option<bool>,
+    pub coalesced: Option<bool>,
+    pub settled: Option<bool>,
+    pub tier: Option<String>,
+    pub unreadable: Option<String>,
+    pub code: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Direct non-wire in-process handle onto an embedded [`JazzCore`]'s
+/// authoritative `Owner.db`. Every method enqueues synchronously onto the
+/// store thread's FIFO channel before returning its reply Promise.
+#[napi]
+pub struct JazzCoreBackendBridge {
+    handle: BackendBridgeHandle,
+    admitted_local_first: Mutex<HashMap<String, u64>>,
+}
+
+#[napi]
+impl JazzCoreBackendBridge {
+    /// Admit a cryptographically verified device-account proof for `forReqUser`
+    /// / `withAttribution` calls on this bridge.
+    #[napi(js_name = "admitLocalFirstSession")]
+    pub fn admit_local_first_session(
+        &self,
+        token: String,
+        app_id: String,
+        claimed_author: String,
+        founding: Option<String>,
+    ) -> napi::Result<()> {
+        let (_, expires_at) = jazz::binding_host::verify_device_account_proof(
+            &token,
+            &app_id,
+            founding.as_deref(),
+            &claimed_author,
+        )
+        .map_err(|error| napi::Error::from_reason(format!("{error:?}")))?;
+        let now = now_unix_seconds()?;
+        let mut admitted = self
+            .admitted_local_first
+            .lock()
+            .expect("admitted local-first lock");
+        admitted.retain(|_, exp| *exp > now);
+        match admitted.get(&claimed_author) {
+            Some(&held) if held >= expires_at => {}
+            _ => {
+                admitted.insert(claimed_author, expires_at);
+            }
+        }
+        Ok(())
+    }
+
+    #[napi(js_name = "query")]
+    pub fn query<'env>(
+        &self,
+        env: &'env Env,
+        query: Uint8Array,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Query {
+                query: query.to_vec(),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "subscribe")]
+    pub fn subscribe<'env>(
+        &self,
+        env: &'env Env,
+        subscription: f64,
+        query: Uint8Array,
+        options_json: String,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let subscription = checked_u64_arg(subscription, "subscription")?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Subscribe {
+                subscription,
+                query: query.to_vec(),
+                options_json,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "unsubscribe")]
+    pub fn unsubscribe<'env>(
+        &self,
+        env: &'env Env,
+        subscription: f64,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let subscription = checked_u64_arg(subscription, "subscription")?;
+        self.dispatch_op(env, BackendOp::Unsubscribe { subscription })
+    }
+
+    #[napi(js_name = "insert")]
+    pub fn insert<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        cells: Uint8Array,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Insert {
+                table,
+                cells: cells.to_vec(),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "update")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        row: Uint8Array,
+        patch: Uint8Array,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Update {
+                table,
+                row,
+                patch: patch.to_vec(),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "upsert")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        row: Uint8Array,
+        cells: Uint8Array,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Upsert {
+                table,
+                row,
+                cells: cells.to_vec(),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "deleteRow")]
+    pub fn delete_row<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        row: Uint8Array,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Delete {
+                table,
+                row,
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "restore")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        row: Uint8Array,
+        cells: Option<Uint8Array>,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Restore {
+                table,
+                row,
+                cells: cells.map(|bytes| bytes.to_vec()),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "updateLargeValues")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_large_values<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        row: Uint8Array,
+        patch: Uint8Array,
+        mutations_json: String,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::UpdateLargeValues {
+                table,
+                row,
+                patch: patch.to_vec(),
+                mutations_json: mutations_json.into_bytes(),
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "beginTransaction")]
+    pub fn begin_transaction<'env>(
+        &self,
+        env: &'env Env,
+        transaction: String,
+        kind: String,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::Begin {
+                transaction,
+                kind,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "commitTransaction")]
+    pub fn commit_transaction<'env>(
+        &self,
+        env: &'env Env,
+        transaction: String,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        self.dispatch_op(env, BackendOp::Commit { transaction })
+    }
+
+    #[napi(js_name = "rollbackTransaction")]
+    pub fn rollback_transaction<'env>(
+        &self,
+        env: &'env Env,
+        transaction: String,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        self.dispatch_op(env, BackendOp::Rollback { transaction })
+    }
+
+    #[napi(js_name = "captureSnapshot")]
+    pub fn capture_snapshot<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        self.dispatch_op(env, BackendOp::CaptureSnapshot)
+    }
+
+    #[napi(js_name = "beginStream")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_stream<'env>(
+        &self,
+        env: &'env Env,
+        stream: f64,
+        table: String,
+        row: Uint8Array,
+        cells: Uint8Array,
+        column: String,
+        mutation: String,
+        options_json: String,
+        transaction: Option<String>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let stream = checked_u64_arg(stream, "stream")?;
+        let row = row_bytes(&row)?;
+        let auth = self.parse_auth(auth)?;
+        self.dispatch_op(
+            env,
+            BackendOp::BeginStream {
+                stream,
+                table,
+                row,
+                cells: cells.to_vec(),
+                column,
+                mutation,
+                options_json,
+                transaction,
+                auth,
+            },
+        )
+    }
+
+    #[napi(js_name = "streamChunk")]
+    pub fn stream_chunk<'env>(
+        &self,
+        env: &'env Env,
+        stream: f64,
+        chunk: Uint8Array,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let stream = checked_u64_arg(stream, "stream")?;
+        self.dispatch_op(
+            env,
+            BackendOp::StreamChunk {
+                stream,
+                chunk: chunk.to_vec(),
+            },
+        )
+    }
+
+    #[napi(js_name = "finishStream")]
+    pub fn finish_stream<'env>(
+        &self,
+        env: &'env Env,
+        stream: f64,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let stream = checked_u64_arg(stream, "stream")?;
+        self.dispatch_op(env, BackendOp::FinishStream { stream })
+    }
+
+    #[napi(js_name = "abortStream")]
+    pub fn abort_stream<'env>(
+        &self,
+        env: &'env Env,
+        stream: f64,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let stream = checked_u64_arg(stream, "stream")?;
+        self.dispatch_op(env, BackendOp::AbortStream { stream })
+    }
+
+    #[napi(js_name = "explainReadClauses")]
+    pub fn explain_read_clauses<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        rows: Vec<Uint8Array>,
+        author: Uint8Array,
+        claims: Option<serde_json::Value>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let parsed_rows: Vec<[u8; 16]> = rows
+            .iter()
+            .map(|r| row_bytes(r))
+            .collect::<napi::Result<_>>()?;
+        let author = self.parse_author_bytes(&author)?;
+        let claims =
+            jazz::binding_args::policy_claims(&author, claims.unwrap_or(serde_json::Value::Null))
+                .map_err(napi::Error::from_reason)?;
+        self.dispatch_op(
+            env,
+            BackendOp::ExplainReadClauses {
+                table,
+                rows: parsed_rows,
+                author,
+                claims,
+            },
+        )
+    }
+
+    #[napi(js_name = "permissionAdvice")]
+    pub fn permission_advice<'env>(
+        &self,
+        env: &'env Env,
+        kind: String,
+        table: String,
+        row: Option<Uint8Array>,
+        cells: Option<Uint8Array>,
+        auth: Option<JazzCoreBackendAuth>,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let auth = self.parse_auth(auth)?;
+        let action = match kind.as_str() {
+            "read" => BackendAdviceAction::Read {
+                table,
+                row: row_bytes(
+                    row.as_ref()
+                        .ok_or_else(|| napi::Error::from_reason("read advice requires row id"))?,
+                )?,
+            },
+            "insert" => BackendAdviceAction::Insert {
+                table,
+                cells: cells
+                    .ok_or_else(|| napi::Error::from_reason("insert advice requires cells"))?
+                    .to_vec(),
+            },
+            "update" => BackendAdviceAction::Update {
+                table,
+                row: row_bytes(
+                    row.as_ref()
+                        .ok_or_else(|| napi::Error::from_reason("update advice requires row id"))?,
+                )?,
+                patch: cells
+                    .ok_or_else(|| napi::Error::from_reason("update advice requires patch"))?
+                    .to_vec(),
+            },
+            "delete" => BackendAdviceAction::Delete {
+                table,
+                row: row_bytes(
+                    row.as_ref()
+                        .ok_or_else(|| napi::Error::from_reason("delete advice requires row id"))?,
+                )?,
+            },
+            other => {
+                return Err(napi::Error::from_reason(format!(
+                    "unknown permission advice kind: {other}"
+                )));
+            }
+        };
+        self.dispatch_op(env, BackendOp::PermissionAdvice { action, auth })
+    }
+
+    #[napi(js_name = "tableIdentity")]
+    pub fn table_identity(&self, table: String) -> napi::Result<String> {
+        self.handle
+            .table_identity(&table)
+            .map(str::to_owned)
+            .ok_or_else(|| napi::Error::from_reason(format!("no table {table}")))
+    }
+
+    /// Close the bridge behind all already-enqueued ops, releasing all open
+    /// transactions, streams, and subscriptions on the store thread.
+    #[napi(js_name = "close")]
+    pub fn close<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
+        let rx = self.handle.close_async();
+        env.spawn_future(async move {
+            let _ = rx.await;
+            Ok(())
+        })
+    }
+
+    fn dispatch_op<'env>(
+        &self,
+        env: &'env Env,
+        op: BackendOp,
+    ) -> napi::Result<PromiseRaw<'env, JazzCoreBackendResult>> {
+        let rx = self.handle.enqueue(op);
+        env.spawn_future(async move {
+            Ok(match rx.await {
+                Ok(outcome) => JazzCoreBackendResult::from_outcome(outcome),
+                Err(_) => JazzCoreBackendResult::closed(),
+            })
+        })
+    }
+
+    fn parse_auth(&self, auth: Option<JazzCoreBackendAuth>) -> napi::Result<BackendAuth> {
+        let Some(auth) = auth else {
+            return Ok(BackendAuth::System);
+        };
+        match auth.kind.as_str() {
+            "system" => Ok(BackendAuth::System),
+            "session" => {
+                let bytes = auth
+                    .author
+                    .ok_or_else(|| napi::Error::from_reason("session auth requires author"))?;
+                let author = self.parse_author_bytes(&bytes)?;
+                let claims = jazz::binding_args::policy_claims(
+                    &author,
+                    auth.claims.unwrap_or(serde_json::Value::Null),
+                )
+                .map_err(napi::Error::from_reason)?;
+                Ok(BackendAuth::Session { author, claims })
+            }
+            "attribution" => {
+                let bytes = auth
+                    .author
+                    .ok_or_else(|| napi::Error::from_reason("attribution auth requires author"))?;
+                let author = self.parse_author_bytes(&bytes)?;
+                Ok(BackendAuth::Attribution { author })
+            }
+            other => Err(napi::Error::from_reason(format!(
+                "unknown backend auth kind: {other}"
+            ))),
+        }
+    }
+
+    fn parse_author_bytes(&self, bytes: &[u8]) -> napi::Result<AuthorSubject> {
+        let canonical = std::str::from_utf8(bytes)
+            .map_err(|_| napi::Error::from_reason("author subject must be canonical UTF-8 JSON"))?;
+        match AuthorSubject::from_untrusted_canonical(canonical) {
+            Ok(author) => Ok(author),
+            Err(untrusted_err) => {
+                let now = now_unix_seconds()?;
+                let admitted = self
+                    .admitted_local_first
+                    .lock()
+                    .expect("admitted local-first lock");
+                if admitted
+                    .get(canonical)
+                    .is_some_and(|&expires_at| expires_at > now)
+                {
+                    AuthorSubject::from_canonical(canonical)
+                        .map_err(|error| napi::Error::from_reason(error.to_string()))
+                } else {
+                    Err(napi::Error::from_reason(untrusted_err.to_string()))
+                }
+            }
+        }
+    }
+}
+
+fn row_bytes(bytes: &[u8]) -> napi::Result<[u8; 16]> {
+    bytes
+        .try_into()
+        .map_err(|_| napi::Error::from_reason("row id must be 16 bytes"))
+}
+
+fn checked_u64_arg(value: f64, name: &str) -> napi::Result<u64> {
+    jazz::binding_args::checked_u64(value, name).map_err(napi::Error::from_reason)
+}
+
+fn now_unix_seconds() -> napi::Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Hold `dir` for this core with an OS file lock: two cores on one sqlite
