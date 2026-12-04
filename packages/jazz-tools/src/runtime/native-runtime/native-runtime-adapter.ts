@@ -166,8 +166,6 @@ export { encodeSchema } from "./schema-codec.js";
 const MAX_CANONICAL_SIGNED_I64_LENGTH = 20;
 const CANONICAL_SIGNED_I64_DECIMAL = /^(?:0|[1-9][0-9]*|-[1-9][0-9]*)$/;
 
-/** The initial fallback delay for an idle pending read when no work wakes it. */
-const PENDING_READ_INITIAL_IDLE_MS = 10;
 /** The longest an idle pending read sleeps between polls when no work wakes it. */
 const PENDING_READ_MAX_IDLE_MS = 50;
 const REMOTE_LINK_HINTS: Record<RemoteLinkState, string> = {
@@ -4426,7 +4424,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const onAbort = () => wake?.();
     owner.pendingNativeReadCancels.add(cancel);
     signal?.addEventListener("abort", onAbort);
-    let idleMs = PENDING_READ_INITIAL_IDLE_MS;
+    let idleMs = 0;
     try {
       for (;;) {
         if (this.closed || owner.closed)
@@ -4470,16 +4468,10 @@ export class NativeRuntimeAdapter implements Runtime {
           if (ready !== null) return ready;
           // Still pending after a work wake: yield a host turn before looping
           // so a run of wakes can never starve socket and storage events.
-          idleMs = Math.min(
-            PENDING_READ_MAX_IDLE_MS,
-            Math.max(PENDING_READ_INITIAL_IDLE_MS, idleMs * 2),
-          );
+          idleMs = Math.min(PENDING_READ_MAX_IDLE_MS, Math.max(1, idleMs * 2));
           if (!this.closed && !owner.closed) await hostTurn();
         } else {
-          idleMs = Math.min(
-            PENDING_READ_MAX_IDLE_MS,
-            Math.max(PENDING_READ_INITIAL_IDLE_MS, idleMs * 2),
-          );
+          idleMs = Math.min(PENDING_READ_MAX_IDLE_MS, Math.max(1, idleMs * 2));
         }
       }
     } finally {
