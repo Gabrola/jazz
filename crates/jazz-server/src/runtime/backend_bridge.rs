@@ -329,7 +329,48 @@ pub enum BackendSubEvent {
     },
 }
 
-pub(super) type BackendOpReply = oneshot::Sender<Result<BackendReply, BackendError>>;
+/// Reply target for one [`BackendOp`]: either a `oneshot` channel (for Rust
+/// async callers) or a direct callback invoked on the store thread (for N-API
+/// callers, avoiding per-op Tokio tasks and `ThreadsafeFunction` allocations).
+pub(super) enum BackendOpReply {
+    Oneshot(oneshot::Sender<Result<BackendReply, BackendError>>),
+    Callback(DirectReply),
+}
+
+pub(super) type DirectReplyFn = Box<dyn FnOnce(Result<BackendReply, BackendError>) + Send>;
+
+pub(super) struct DirectReply(Option<DirectReplyFn>);
+
+impl DirectReply {
+    fn new(f: impl FnOnce(Result<BackendReply, BackendError>) + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+
+    fn send(mut self, outcome: Result<BackendReply, BackendError>) {
+        if let Some(f) = self.0.take() {
+            f(outcome);
+        }
+    }
+}
+
+impl Drop for DirectReply {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(Err(BackendError::closed("Jazz backend bridge is closed")));
+        }
+    }
+}
+
+impl BackendOpReply {
+    pub(super) fn send(self, outcome: Result<BackendReply, BackendError>) {
+        match self {
+            Self::Oneshot(tx) => {
+                let _ = tx.send(outcome);
+            }
+            Self::Callback(cb) => cb.send(outcome),
+        }
+    }
+}
 
 /// Sendable handle to one open embedded backend bridge.
 ///
@@ -371,12 +412,36 @@ impl BackendBridgeHandle {
             let _ = tx.send(Err(BackendError::closed("Jazz backend bridge is closed")));
             return rx;
         }
-        if let Err(error) = self.runtime.dispatch(Job::BackendOp(self.id, op, tx)) {
+        if let Err(error) =
+            self.runtime
+                .dispatch(Job::BackendOp(self.id, op, BackendOpReply::Oneshot(tx)))
+        {
             // `tx` was moved into `Job::BackendOp` and dropped on send error,
             // so `rx.await` reports the channel closure cleanly.
             let _ = error;
         }
         rx
+    }
+
+    /// Synchronously enqueue `op` onto the store thread in FIFO order and
+    /// deliver its outcome directly to `on_reply` from the store thread
+    /// (bypassing Tokio and per-operation oneshot channels).
+    ///
+    /// If the bridge or store closes before `op` executes, `on_reply` is
+    /// guaranteed to be called once with a `Closed` error.
+    pub fn enqueue_with(
+        &self,
+        op: BackendOp,
+        on_reply: impl FnOnce(Result<BackendReply, BackendError>) + Send + 'static,
+    ) {
+        let reply = DirectReply::new(on_reply);
+        if self.closed.load(Ordering::Acquire) {
+            reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
+            return;
+        }
+        let _ = self
+            .runtime
+            .dispatch(Job::BackendOp(self.id, op, BackendOpReply::Callback(reply)));
     }
 
     /// Synchronously enqueue bridge closure behind all previously enqueued ops.
@@ -837,7 +902,7 @@ impl<C: jazz::storage::SqlConnection + Send> BackendBridgeSession<C> {
             let _ = block_on(db.abort_streaming_value_upload(stream.upload));
         }
         for parked in self.parked {
-            let _ = parked
+            parked
                 .reply
                 .send(Err(BackendError::closed("Jazz backend bridge closed")));
         }
@@ -1053,10 +1118,15 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
     }
 
-    pub(super) fn backend_op(&mut self, id: BackendBridgeId, op: BackendOp, reply: BackendOpReply) {
+    pub(super) fn backend_op(
+        &mut self,
+        id: BackendBridgeId,
+        op: BackendOp,
+        reply: BackendOpReply,
+    ) -> bool {
         let Some(bridge) = self.backend_bridges.get_mut(&id) else {
-            let _ = reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
-            return;
+            reply.send(Err(BackendError::closed("Jazz backend bridge is closed")));
+            return false;
         };
         if !bridge.parked.is_empty() {
             bridge.parked.push_back(ParkedBackendOp {
@@ -1064,9 +1134,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 reply,
                 ran_at: u64::MAX,
             });
-            return;
+            return false;
         }
-        self.run_backend_op(id, op, reply);
+        let op_needs_tick = backend_op_needs_tick(&op, bridge);
+        let parked = self.run_backend_op(id, op, reply);
+        op_needs_tick || parked
     }
 
     fn run_backend_op(
@@ -1088,7 +1160,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 .push_front(ParkedBackendOp { op, reply, ran_at });
             return true;
         }
-        let _ = reply.send(outcome);
+        reply.send(outcome);
         false
     }
 
@@ -1236,6 +1308,39 @@ fn sub_event(subscription: u64, event: SubscriptionEvent) -> (BackendSubEvent, b
             },
             true,
         ),
+    }
+}
+
+fn backend_op_needs_tick<C: jazz::storage::SqlConnection + Send>(
+    op: &BackendOp,
+    bridge: &BackendBridgeSession<C>,
+) -> bool {
+    match op {
+        BackendOp::Subscribe { .. } | BackendOp::Unsubscribe { .. } | BackendOp::Commit { .. } => {
+            true
+        }
+        BackendOp::Insert { transaction, .. }
+        | BackendOp::Update { transaction, .. }
+        | BackendOp::Upsert { transaction, .. }
+        | BackendOp::Delete { transaction, .. }
+        | BackendOp::Restore { transaction, .. }
+        | BackendOp::UpdateLargeValues { transaction, .. } => transaction.is_none(),
+        BackendOp::FinishStream { stream } => bridge
+            .streams
+            .get(stream)
+            .is_none_or(|open| open.transaction.is_none()),
+        // Pure reads and transaction staging/rollback produce neither committed
+        // writes nor subscription deltas; skipping Owner::tick preserves the
+        // active savepoint overlay across staged writes and avoids idle ticks.
+        BackendOp::Query { .. }
+        | BackendOp::Begin { .. }
+        | BackendOp::Rollback { .. }
+        | BackendOp::CaptureSnapshot
+        | BackendOp::BeginStream { .. }
+        | BackendOp::StreamChunk { .. }
+        | BackendOp::AbortStream { .. }
+        | BackendOp::ExplainReadClauses { .. }
+        | BackendOp::PermissionAdvice { .. } => false,
     }
 }
 
@@ -2530,6 +2635,162 @@ mod tests {
         }
 
         bridge.close_async().await.unwrap();
+        store.close().unwrap();
+    }
+
+    /// Staging many writes (interleaved with in-transaction reads) through the
+    /// embedded backend bridge keeps the transaction's SQLite savepoint overlay
+    /// applied across every stage (zero O(N^2) overlay replays), and read-only
+    /// bridge queries do not trigger redundant `Owner::tick` runs.
+    #[tokio::test]
+    async fn bridge_preserves_transaction_overlay_across_staged_writes_and_skips_read_ticks() {
+        let (store, bridge, _events) = open_notes_bridge().await;
+        let alice = AuthorSubject::authenticated("https://auth.example", "alice").unwrap();
+        let alice_sub = Value::String(alice.principal_parts().1);
+
+        let tx = "66666666666666666666666666666666".to_owned();
+        bridge
+            .enqueue(BackendOp::Begin {
+                transaction: tx.clone(),
+                kind: "mergeable".to_owned(),
+                auth: BackendAuth::System,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Stage 100 inserts with periodic in-transaction reads: Db::pinned_view
+        // (cached bundle) and StoreLoop (needs_tick = false for staged ops)
+        // must preserve the active savepoint overlay with zero replays.
+        for i in 0..100usize {
+            bridge
+                .enqueue(BackendOp::Insert {
+                    table: "notes".to_owned(),
+                    cells: encode_cells(&[
+                        ("owner", alice_sub.clone()),
+                        ("org", Value::String("acme".to_owned())),
+                        ("body", Value::String(format!("row-{i}"))),
+                    ]),
+                    options_json: "{}".to_owned(),
+                    transaction: Some(tx.clone()),
+                    auth: BackendAuth::System,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if i % 25 == 24 {
+                let visible = bridge
+                    .enqueue(BackendOp::Query {
+                        query: notes_query_bytes(),
+                        options_json: "{}".to_owned(),
+                        transaction: Some(tx.clone()),
+                        auth: BackendAuth::System,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(decode_row_count(visible), i + 1);
+            }
+        }
+
+        // Verify zero overlay replays occurred across all 100 staged writes + 4 tx reads.
+        let (replays_tx, replays_rx) = oneshot::channel();
+        bridge
+            .runtime
+            .dispatch(Job::Test(Box::new(move |owner| {
+                let _ = replays_tx.send(owner.db.overlay_replays_for_test());
+            })))
+            .unwrap();
+        assert_eq!(
+            replays_rx.await.unwrap(),
+            0,
+            "cached pinned_view and staged BackendOps must not settle the overlay"
+        );
+
+        bridge
+            .enqueue(BackendOp::Commit { transaction: tx })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Fence behind the Commit's own post-slice Owner::tick via one query, then
+        // verify 10 subsequent read-only queries trigger zero additional ticks.
+        let first = bridge
+            .enqueue(BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode_row_count(first), 100);
+
+        let ticks_before = store.inner.ticks.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            let reply = bridge
+                .enqueue(BackendOp::Query {
+                    query: notes_query_bytes(),
+                    options_json: "{}".to_owned(),
+                    transaction: None,
+                    auth: BackendAuth::System,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode_row_count(reply), 100);
+        }
+        assert_eq!(
+            store.inner.ticks.load(Ordering::Relaxed),
+            ticks_before,
+            "read-only BackendOp::Query calls should not trigger Owner::tick"
+        );
+
+        bridge.close_async().await.unwrap();
+        store.close().unwrap();
+    }
+
+    /// `enqueue_with` invokes the reply callback directly from the store thread
+    /// without a Tokio oneshot hop, and delivers a `Closed` error if called
+    /// after bridge closure.
+    #[tokio::test]
+    async fn bridge_enqueue_with_delivers_replies_and_closed_error_after_close() {
+        let (store, bridge, _events) = open_notes_bridge().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        bridge.enqueue_with(
+            BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            },
+            move |outcome| {
+                let _ = tx.send(outcome);
+            },
+        );
+        let reply = rx.recv().unwrap().expect("direct query reply");
+        assert_eq!(decode_row_count(reply), 0);
+
+        bridge.close_async().await.unwrap();
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        bridge.enqueue_with(
+            BackendOp::Query {
+                query: notes_query_bytes(),
+                options_json: "{}".to_owned(),
+                transaction: None,
+                auth: BackendAuth::System,
+            },
+            move |outcome| {
+                let _ = closed_tx.send(outcome);
+            },
+        );
+        let err = closed_rx
+            .recv()
+            .unwrap()
+            .expect_err("op after close must report Closed");
+        assert_eq!(err.code, "Closed");
         store.close().unwrap();
     }
 }

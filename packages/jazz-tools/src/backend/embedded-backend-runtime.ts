@@ -54,8 +54,8 @@ import {
 } from "../runtime/native-runtime/native-codec.js";
 import { unreadableTargetError } from "../runtime/native-runtime/native-error-code.js";
 import {
-  addNestedOuterColumns,
-  assertNoUnsupportedPermissionIntrospection,
+  addNestedOuterColumnsInPlace,
+  assertNoUnsupportedPermissionIntrospectionFromParsed,
   assertSupportedReadOptions,
   branchViewFromWriteContext,
   decodeSubscriptionDelta,
@@ -64,11 +64,12 @@ import {
   encodeCellsForRow,
   encodeCellsForStreamingPatch,
   encodeCellsForStreamingRow,
-  encodeQueryJson,
+  encodeParsedQuery,
   openTransactionIdFromOptions,
+  parseRuntimeQuery,
   parseUuid,
-  queryHasArraySubqueries,
-  queryIncludesDeleted,
+  queryHasArraySubqueriesFromParsed,
+  queryIncludesDeletedFromParsed,
   readOptions,
   readRelationSnapshot,
   readRowBatches,
@@ -77,7 +78,7 @@ import {
   rowsFromBatches,
   rowsFromRelationSnapshot,
   sessionFromWriteContext,
-  subscriptionOutputColumns,
+  subscriptionOutputColumnsFromParsed,
   txIdFromContext,
   type EncodedBranchView,
   type RuntimeSession,
@@ -278,12 +279,14 @@ function addCreatorAsMemberOption(writeContext?: string | null): boolean | undef
 export class EmbeddedBackendRuntime implements Runtime {
   private readonly writes = new Map<TxId, PendingWrite>();
   private readonly pendingWrites = new Set<PendingWrite>();
+  private readonly pendingReplies = new Map<number, (reply: JazzCoreBackendResult) => void>();
   private readonly liveQueries = new Map<number, LiveSubscription>();
   private readonly transactions = new Map<OpenTransactionId, OpenTransactionState>();
   private readonly streamsInFlight = new Set<Promise<void>>();
   private readonly committing = new Set<Promise<void>>();
   private readonly syncStatusListeners = new Set<() => void>();
   private mutationErrorCallback?: (event: MutationErrorEvent) => void;
+  private nextReqId = 1;
   private nextWriteId = 1;
   private nextHandle = 1;
   private nextStreamId = 1;
@@ -331,6 +334,29 @@ export class EmbeddedBackendRuntime implements Runtime {
         );
       }
     }
+  }
+
+  /** Route one direct reply delivered from the store thread over the persistent TSFN. */
+  handleReply(reply: JazzCoreBackendResult): void {
+    const reqId = reply.reqId;
+    if (reqId === undefined) return;
+    const resolve = this.pendingReplies.get(reqId);
+    if (!resolve) return;
+    this.pendingReplies.delete(reqId);
+    resolve(reply);
+  }
+
+  private callBridge(dispatch: (reqId: number) => void): Promise<JazzCoreBackendResult> {
+    const reqId = this.nextReqId++;
+    return new Promise<JazzCoreBackendResult>((resolve, reject) => {
+      this.pendingReplies.set(reqId, resolve);
+      try {
+        dispatch(reqId);
+      } catch (error) {
+        this.pendingReplies.delete(reqId);
+        reject(error);
+      }
+    });
   }
 
   /** Route one multiplexed subscription event delivered by the native bridge. */
@@ -462,19 +488,26 @@ export class EmbeddedBackendRuntime implements Runtime {
   ): Promise<unknown> {
     this.assertOpen("Query");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
-    const queryBytes = encodeQueryJson(coreQueryJson, this.schema);
+    const parsed = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsed);
+    addNestedOuterColumnsInPlace(parsed);
+    const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
     const auth = readAuthFromSession(readSession(sessionJson));
-    const opts = encodeJsonWithBytes(
-      readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson),
+    const includesDeleted = queryIncludesDeletedFromParsed(parsed);
+    const opts =
+      tier == null && !includesDeleted && optionsJson == null
+        ? "{}"
+        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
+    const reply = checkReply(
+      await this.callBridge((reqId) =>
+        this.bridge.query(reqId, queryBytes, opts, transaction, auth),
+      ),
     );
-    const reply = checkReply(await this.bridge.query(queryBytes, opts, transaction, auth));
     const rowsBytes = reply.rows ?? new Uint8Array(0);
-    const projected = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
-    return queryHasArraySubqueries(coreQueryJson) || reply.relation === true
+    const projected = subscriptionOutputColumnsFromParsed(parsed, this.schema).rootColumns;
+    return queryHasArraySubqueriesFromParsed(parsed) || reply.relation === true
       ? rowsFromRelationSnapshot(readRelationSnapshot(rowsBytes), this.schema, projected)
       : rowsFromBatches(readRowBatches(rowsBytes), this.schema, projected);
   }
@@ -487,19 +520,22 @@ export class EmbeddedBackendRuntime implements Runtime {
   ): number {
     this.assertOpen("Subscription");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
-    const queryBytes = encodeQueryJson(coreQueryJson, this.schema);
+    const parsed = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsed);
+    addNestedOuterColumnsInPlace(parsed);
+    const queryBytes = encodeParsedQuery(parsed, this.schema, queryJson);
     const auth = readAuthFromSession(readSession(sessionJson));
-    const opts = encodeJsonWithBytes(
-      readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson),
-    );
+    const includesDeleted = queryIncludesDeletedFromParsed(parsed);
+    const opts =
+      tier == null && !includesDeleted && optionsJson == null
+        ? "{}"
+        : encodeJsonWithBytes(readOptions(tier, includesDeleted, optionsJson));
     const handle = this.nextHandle++;
     this.liveQueries.set(handle, {
       queryBytes,
       optionsJson: opts,
       auth,
-      outputColumns: subscriptionOutputColumns(coreQueryJson, this.schema),
+      outputColumns: subscriptionOutputColumnsFromParsed(parsed, this.schema),
       active: false,
     });
     return handle;
@@ -520,8 +556,9 @@ export class EmbeddedBackendRuntime implements Runtime {
       return;
     }
     live.active = true;
-    void this.bridge
-      .subscribe(handle, live.queryBytes, live.optionsJson, live.auth)
+    void this.callBridge((reqId) =>
+      this.bridge.subscribe(reqId, handle, live.queryBytes, live.optionsJson, live.auth),
+    )
       .then((reply) => {
         checkReply(reply);
       })
@@ -543,7 +580,7 @@ export class EmbeddedBackendRuntime implements Runtime {
     live.callback = undefined;
     if (!live.active || this.closed) return;
     live.active = false;
-    void this.bridge.unsubscribe(handle).catch(() => undefined);
+    void this.callBridge((reqId) => this.bridge.unsubscribe(reqId, handle)).catch(() => undefined);
   }
 
   // ---- writes -----------------------------------------------------------
@@ -576,7 +613,9 @@ export class EmbeddedBackendRuntime implements Runtime {
         : {}),
     });
     const receipt = this.dispatchMutation(ctx, () =>
-      this.bridge.insert(table, cells, opts, ctx.transaction, ctx.auth),
+      this.callBridge((reqId) =>
+        this.bridge.insert(reqId, table, cells, opts, ctx.transaction, ctx.auth),
+      ),
     );
     const row = writeRow(table, id, definition.columns, values);
     return { id: row.id, values: row.values, ...receipt };
@@ -594,10 +633,13 @@ export class EmbeddedBackendRuntime implements Runtime {
     const ctx = this.writeContextInfo(writeContext, "Update");
     const row = parseUuid(objectId);
     const patch = encodeCellsForPatch(definition, values);
-    const opts = encodeJsonWithBytes(viewOptions(ctx));
+    const opts = encodeViewOptions(ctx);
     return this.dispatchMutation(
       ctx,
-      () => this.bridge.update(table, row, patch, opts, ctx.transaction, ctx.auth),
+      () =>
+        this.callBridge((reqId) =>
+          this.bridge.update(reqId, table, row, patch, opts, ctx.transaction, ctx.auth),
+        ),
       table,
     );
   }
@@ -614,9 +656,11 @@ export class EmbeddedBackendRuntime implements Runtime {
     const ctx = this.writeContextInfo(writeContext, "Upsert");
     const row = parseUuid(objectId);
     const cells = encodeCellsForRow(definition, values, table);
-    const opts = encodeJsonWithBytes(viewOptions(ctx));
+    const opts = encodeViewOptions(ctx);
     return this.dispatchMutation(ctx, () =>
-      this.bridge.upsert(table, row, cells, opts, ctx.transaction, ctx.auth),
+      this.callBridge((reqId) =>
+        this.bridge.upsert(reqId, table, row, cells, opts, ctx.transaction, ctx.auth),
+      ),
     );
   }
 
@@ -625,9 +669,11 @@ export class EmbeddedBackendRuntime implements Runtime {
     this.definition(table);
     const ctx = this.writeContextInfo(writeContext, "Delete");
     const row = parseUuid(objectId);
-    const opts = encodeJsonWithBytes(viewOptions(ctx));
+    const opts = encodeViewOptions(ctx);
     return this.dispatchMutation(ctx, () =>
-      this.bridge.deleteRow(table, row, opts, ctx.transaction, ctx.auth),
+      this.callBridge((reqId) =>
+        this.bridge.deleteRow(reqId, table, row, opts, ctx.transaction, ctx.auth),
+      ),
     );
   }
 
@@ -644,12 +690,17 @@ export class EmbeddedBackendRuntime implements Runtime {
     const row = parseUuid(objectId);
     const hasValues = Object.keys(values).length > 0;
     const cells = hasValues ? encodeCellsForRow(definition, values, table) : undefined;
-    const opts = encodeJsonWithBytes({
-      ...(ctx.branchView?.head ? { branch: ctx.branchView.head } : {}),
-      ...(ctx.updatedAtMs !== undefined ? { updatedAtMs: ctx.updatedAtMs } : {}),
-    });
+    const opts =
+      ctx.branchView?.head === undefined && ctx.updatedAtMs === undefined
+        ? "{}"
+        : encodeJsonWithBytes({
+            ...(ctx.branchView?.head ? { branch: ctx.branchView.head } : {}),
+            ...(ctx.updatedAtMs !== undefined ? { updatedAtMs: ctx.updatedAtMs } : {}),
+          });
     const receipt = this.dispatchMutation(ctx, () =>
-      this.bridge.restore(table, row, cells, opts, ctx.transaction, ctx.auth),
+      this.callBridge((reqId) =>
+        this.bridge.restore(reqId, table, row, cells, opts, ctx.transaction, ctx.auth),
+      ),
     );
     const materialized = writeRow(table, objectId, definition.columns, values);
     return { id: materialized.id, values: materialized.values, ...receipt };
@@ -676,18 +727,21 @@ export class EmbeddedBackendRuntime implements Runtime {
     const row = parseUuid(objectId);
     const patch = encodeCellsForPatch(definition, values);
     const mutationsJson = encodeJsonWithBytes(descriptors);
-    const opts = encodeJsonWithBytes(viewOptions(ctx));
+    const opts = encodeViewOptions(ctx);
     return this.dispatchMutation(
       ctx,
       () =>
-        this.bridge.updateLargeValues(
-          table,
-          row,
-          patch,
-          mutationsJson,
-          opts,
-          ctx.transaction,
-          ctx.auth,
+        this.callBridge((reqId) =>
+          this.bridge.updateLargeValues(
+            reqId,
+            table,
+            row,
+            patch,
+            mutationsJson,
+            opts,
+            ctx.transaction,
+            ctx.auth,
+          ),
         ),
       table,
     );
@@ -751,16 +805,29 @@ export class EmbeddedBackendRuntime implements Runtime {
         ? encodeCellsForStreamingPatch(definition, values, column)
         : encodeCellsForStreamingRow(definition, values, column, table);
     const stream = this.nextStreamId++;
-    const opts = encodeJsonWithBytes(viewOptions(ctx));
-    const begun = this.bridge
-      .beginStream(stream, table, row, cells, column, mutation, opts, ctx.transaction, ctx.auth)
-      .then(checkReply);
+    const opts = encodeViewOptions(ctx);
+    const begun = this.callBridge((reqId) =>
+      this.bridge.beginStream(
+        reqId,
+        stream,
+        table,
+        row,
+        cells,
+        column,
+        mutation,
+        opts,
+        ctx.transaction,
+        ctx.auth,
+      ),
+    ).then(checkReply);
 
     const push = async (bytes: Uint8Array) => {
       const windowBytes = 64 * 1024;
       for (let offset = 0; offset < bytes.byteLength; offset += windowBytes) {
         checkReply(
-          await this.bridge.streamChunk(stream, bytes.subarray(offset, offset + windowBytes)),
+          await this.callBridge((reqId) =>
+            this.bridge.streamChunk(reqId, stream, bytes.subarray(offset, offset + windowBytes)),
+          ),
         );
       }
     };
@@ -791,14 +858,18 @@ export class EmbeddedBackendRuntime implements Runtime {
       }
       if (pendingHighSurrogate) await push(utf8Encoder.encode(pendingHighSurrogate));
     } catch (error) {
-      void this.bridge.abortStream(stream).catch(() => undefined);
+      void this.callBridge((reqId) => this.bridge.abortStream(reqId, stream)).catch(
+        () => undefined,
+      );
       throw error;
     }
 
     if (transaction) {
-      const staged = this.bridge.finishStream(stream).then((reply) => {
-        checkReply(reply);
-      });
+      const staged = this.callBridge((reqId) => this.bridge.finishStream(reqId, stream)).then(
+        (reply) => {
+          checkReply(reply);
+        },
+      );
       staged.catch(() => undefined);
       transaction.requests.push(staged);
       transaction.staged = true;
@@ -813,7 +884,10 @@ export class EmbeddedBackendRuntime implements Runtime {
     return {
       id: formatUuid(row),
       kind: "committed",
-      txId: this.trackWrite(this.bridge.finishStream(stream), ctx.writerKey),
+      txId: this.trackWrite(
+        this.callBridge((reqId) => this.bridge.finishStream(reqId, stream)),
+        ctx.writerKey,
+      ),
     };
   }
 
@@ -829,7 +903,9 @@ export class EmbeddedBackendRuntime implements Runtime {
       throw new Error(`Begin transaction failed: transaction ${id} has already been opened`);
     }
     const { auth, writerKey } = parseWriteAuth(sessionJson);
-    const begun = this.bridge.beginTransaction(id, kind, auth).then((reply) => {
+    const begun = this.callBridge((reqId) =>
+      this.bridge.beginTransaction(reqId, id, kind, auth),
+    ).then((reply) => {
       checkReply(reply);
     });
     begun.catch(() => undefined);
@@ -861,7 +937,9 @@ export class EmbeddedBackendRuntime implements Runtime {
     }
     if (tx.refused) {
       this.transactions.delete(id);
-      void this.bridge.rollbackTransaction(id).catch(() => undefined);
+      void this.callBridge((reqId) => this.bridge.rollbackTransaction(reqId, id)).catch(
+        () => undefined,
+      );
       return Promise.reject(tx.refused);
     }
     if (!tx.staged && tx.kind === "mergeable") {
@@ -872,11 +950,15 @@ export class EmbeddedBackendRuntime implements Runtime {
     this.transactions.delete(id);
     const committed = Promise.all(tx.requests).then(
       () =>
-        this.trackWrite(this.bridge.commitTransaction(id), tx.writerKey, {
-          kind: tx.kind,
-        }),
+        this.trackWrite(
+          this.callBridge((reqId) => this.bridge.commitTransaction(reqId, id)),
+          tx.writerKey,
+          { kind: tx.kind },
+        ),
       (error: unknown) => {
-        void this.bridge.rollbackTransaction(id).catch(() => undefined);
+        void this.callBridge((reqId) => this.bridge.rollbackTransaction(reqId, id)).catch(
+          () => undefined,
+        );
         throw error;
       },
     );
@@ -897,13 +979,13 @@ export class EmbeddedBackendRuntime implements Runtime {
       );
     }
     this.transactions.delete(id);
-    checkReply(await this.bridge.rollbackTransaction(id));
+    checkReply(await this.callBridge((reqId) => this.bridge.rollbackTransaction(reqId, id)));
     return true;
   }
 
   async captureSnapshot(): Promise<SnapshotRef> {
     this.assertOpen("Capture snapshot");
-    const reply = checkReply(await this.bridge.captureSnapshot());
+    const reply = checkReply(await this.callBridge((reqId) => this.bridge.captureSnapshot(reqId)));
     return parseSnapshotRef(utf8Decoder.decode(reply.snapshot ?? new Uint8Array(0)));
   }
 
@@ -919,7 +1001,9 @@ export class EmbeddedBackendRuntime implements Runtime {
     if (!native?.identity) throw new Error("explain needs a user to explain for");
     const rowIds = rows.map((id) => parseUuid(id));
     const reply = checkReply(
-      await this.bridge.explainReadClauses(table, rowIds, native.identity, native.claims),
+      await this.callBridge((reqId) =>
+        this.bridge.explainReadClauses(reqId, table, rowIds, native.identity, native.claims),
+      ),
     );
     return {
       clauses: reply.explainedClauses ?? 0,
@@ -989,7 +1073,11 @@ export class EmbeddedBackendRuntime implements Runtime {
     const auth = this.adviceAuth(session);
     if (!auth) return "unknown";
     try {
-      const reply = checkReply(await this.bridge.permissionAdvice(kind, table, row, cells, auth));
+      const reply = checkReply(
+        await this.callBridge((reqId) =>
+          this.bridge.permissionAdvice(reqId, kind, table, row, cells, auth),
+        ),
+      );
       const advice = reply.advice;
       return advice === "allowed" || advice === "denied" ? advice : "unknown";
     } catch {
@@ -1098,7 +1186,19 @@ export class EmbeddedBackendRuntime implements Runtime {
     }
     this.transactions.clear();
     this.notifySyncStatus();
-    this.closePromise = this.bridge.close().catch(() => undefined);
+    this.closePromise = this.bridge
+      .close()
+      .catch(() => undefined)
+      .then(() => {
+        if (this.pendingReplies.size > 0) {
+          const closed: JazzCoreBackendResult = {
+            errorCode: "Closed",
+            errorMessage: "Jazz backend bridge is closed",
+          };
+          for (const resolve of this.pendingReplies.values()) resolve(closed);
+          this.pendingReplies.clear();
+        }
+      });
     return this.closePromise;
   }
 
@@ -1271,10 +1371,17 @@ export class EmbeddedBackendRuntime implements Runtime {
   }
 }
 
-function viewOptions(ctx: WriteContextInfo): object {
-  return {
+function encodeViewOptions(ctx: WriteContextInfo): string {
+  if (
+    ctx.branchView?.head === undefined &&
+    ctx.branchView?.base === undefined &&
+    ctx.updatedAtMs === undefined
+  ) {
+    return "{}";
+  }
+  return encodeJsonWithBytes({
     ...(ctx.branchView?.head ? { head: ctx.branchView.head } : {}),
     ...(ctx.branchView?.base ? { base: ctx.branchView.base } : {}),
     ...(ctx.updatedAtMs !== undefined ? { updatedAtMs: ctx.updatedAtMs } : {}),
-  };
+  });
 }

@@ -6884,7 +6884,7 @@ function readQueryArraySubqueriesForParsed(
   return readQueryArraySubqueries(parsed.array_subqueries, parsed.table, schema);
 }
 
-function encodeParsedQuery(
+export function encodeParsedQuery(
   parsed: ParsedRuntimeQuery,
   schema: WasmSchema,
   rawQueryJson: string,

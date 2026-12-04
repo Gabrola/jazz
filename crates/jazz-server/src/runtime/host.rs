@@ -66,7 +66,9 @@ pub(super) enum Job {
     Test(Box<dyn FnOnce(&mut Owner) + Send>),
 }
 impl Job {
-    fn run<C: jazz::storage::SqlConnection + Send>(self, owner: &mut Owner<C>) {
+    /// Execute one runtime job on `owner`. Returns `true` when `Owner::tick`
+    /// should run after draining the current slice.
+    fn run<C: jazz::storage::SqlConnection + Send>(self, owner: &mut Owner<C>) -> bool {
         match self {
             Self::Open(
                 paced,
@@ -151,7 +153,7 @@ impl Job {
             Self::OpenBackendBridge(id, bundle, schema_hash, events, reply) => {
                 let _ = reply.send(owner.open_backend_bridge(id, bundle, schema_hash, events));
             }
-            Self::BackendOp(id, op, reply) => owner.backend_op(id, op, reply),
+            Self::BackendOp(id, op, reply) => return owner.backend_op(id, op, reply),
             Self::CloseBackendBridge(id, reply) => {
                 owner.close_backend_bridge(id);
                 if let Some(reply) = reply {
@@ -167,6 +169,7 @@ impl Job {
                 .downcast_mut()
                 .expect("native test owner")),
         }
+        true
     }
 }
 type HostTableJob = Box<dyn FnOnce(&dyn HostTables) + Send>;
@@ -1153,11 +1156,11 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             let mut next = first;
             while let Some(item) = next.take() {
                 self.host_work(deadline);
-                tick |= !matches!(item, Work::Host);
-                if !self.handle(item) {
+                let Some(item_needs_tick) = self.handle(item) else {
                     self.stop();
                     return;
-                }
+                };
+                tick |= item_needs_tick;
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -1216,13 +1219,17 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
         }
     }
 
-    /// Do `work`; false once the store is to close.
-    pub(super) fn handle(&mut self, work: Work) -> bool {
+    /// Do `work`; `None` once the store is to close, otherwise `Some(needs_tick)`.
+    pub(super) fn handle(&mut self, work: Work) -> Option<bool> {
         match work {
             // Run before every item.
-            Work::Host => {}
+            Work::Host => Some(false),
             // Without a runtime the job is dropped, and its caller told so.
-            Work::Owner(job) => self.on_owner(|owner| job.run(owner)),
+            Work::Owner(job) => {
+                let mut needs_tick = false;
+                self.on_owner(|owner| needs_tick = job.run(owner));
+                Some(needs_tick)
+            }
             Work::Start(start) => {
                 let started = match &self.state {
                     State::Running(_) => {
@@ -1231,14 +1238,15 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     State::Idle(_) => self.open_runtime(start.runtime, start.initial),
                 };
                 let _ = start.reply.send(started);
+                Some(true)
             }
             Work::Stop(reply) => {
                 self.stop();
                 let _ = reply.send(());
+                Some(false)
             }
-            Work::Close => return false,
+            Work::Close => None,
         }
-        true
     }
 
     /// Open the runtime on the file. If it fails, the file is opened afresh
