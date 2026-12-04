@@ -14,7 +14,12 @@ import {
   fieldIndex,
   nativeRowDescriptorPublicName,
   readDescriptor,
+  readF64Le,
+  readI32Le,
+  readI64LeBigInt,
   readNativeRowDescriptor,
+  readU64LeAsNumber,
+  readU64LeBigInt,
   writeNativeRowDescriptor,
   storageColumnValueType,
   type DescriptorField,
@@ -587,6 +592,113 @@ describe("native row codec", () => {
         },
       ],
     });
+  });
+
+  it("matches DataView bit-for-bit across integer, bigint, timestamp, float64, and varint boundaries", () => {
+    const i32Samples = [0, 1, -1, 127, -128, 0x7fffffff, -0x80000000, 0x12345678, -0x12345678];
+    for (const sample of i32Samples) {
+      const buf = new Uint8Array(4);
+      new DataView(buf.buffer).setInt32(0, sample, true);
+      expect(readI32Le(buf)).toBe(sample);
+    }
+    expect(() => readI32Le(new Uint8Array(3))).toThrow(RangeError);
+
+    const i64Samples = [
+      0n,
+      1n,
+      -1n,
+      -2n,
+      0xffffffffn,
+      0x100000000n,
+      -0x100000000n,
+      0x7fffffffffffffffn,
+      -0x8000000000000000n,
+    ];
+    for (const sample of i64Samples) {
+      const buf = new Uint8Array(8);
+      new DataView(buf.buffer).setBigInt64(0, sample, true);
+      expect(readI64LeBigInt(buf)).toBe(sample);
+    }
+    expect(() => readI64LeBigInt(new Uint8Array(7))).toThrow(RangeError);
+
+    const u64Samples = [
+      0n,
+      1n,
+      0xffffffffn,
+      0x100000000n,
+      1775000000000n,
+      BigInt(Number.MAX_SAFE_INTEGER),
+      BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+      0xffffffffffffffffn,
+    ];
+    for (const sample of u64Samples) {
+      const buf = new Uint8Array(8);
+      new DataView(buf.buffer).setBigUint64(0, sample, true);
+      expect(readU64LeBigInt(buf)).toBe(sample);
+      expect(readU64LeAsNumber(buf)).toBe(Number(sample));
+    }
+    expect(() => readU64LeAsNumber(new Uint8Array(7))).toThrow(RangeError);
+    expect(() => readU64LeBigInt(new Uint8Array(7))).toThrow(RangeError);
+
+    const f64Samples = [
+      0,
+      -0,
+      1,
+      -1,
+      Math.PI,
+      Number.MAX_VALUE,
+      Number.MIN_VALUE,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.NaN,
+    ];
+    for (const sample of f64Samples) {
+      const buf = new Uint8Array(8);
+      new DataView(buf.buffer).setFloat64(0, sample, true);
+      expect(Object.is(readF64Le(buf), sample)).toBe(true);
+    }
+    expect(() => readF64Le(new Uint8Array(7))).toThrow(RangeError);
+
+    const varintSamples = [
+      0,
+      1,
+      127,
+      128,
+      16383,
+      16384,
+      (1 << 28) - 1,
+      1 << 28,
+      2 ** 35,
+      2 ** 42,
+      2 ** 49 - 1,
+      2 ** 49,
+      Number.MAX_SAFE_INTEGER,
+    ];
+    for (const sample of varintSamples) {
+      const writer = new PostcardWriter();
+      writer.u64(sample);
+      const reader = new PostcardReader(writer.finish());
+      expect(reader.u64()).toBe(sample);
+      expect(reader.done()).toBe(true);
+    }
+
+    // Non-minimal LEB128 varints (2-byte, 7-byte, and 8-byte) must still be refused.
+    expect(() => new PostcardReader(Uint8Array.of(0x80, 0x00)).u64()).toThrow(
+      "postcard u64 is not minimally encoded",
+    );
+    expect(() =>
+      new PostcardReader(Uint8Array.of(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00)).u64(),
+    ).toThrow("postcard u64 is not minimally encoded");
+    expect(() =>
+      new PostcardReader(Uint8Array.of(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00)).u64(),
+    ).toThrow("postcard u64 is not minimally encoded");
+
+    // Values above Number.MAX_SAFE_INTEGER must still be refused by u64().
+    const overSafe = new PostcardWriter();
+    overSafe.u64(BigInt(Number.MAX_SAFE_INTEGER) + 1n);
+    expect(() => new PostcardReader(overSafe.finish()).u64()).toThrow(
+      "exceeds Number.MAX_SAFE_INTEGER",
+    );
   });
 });
 

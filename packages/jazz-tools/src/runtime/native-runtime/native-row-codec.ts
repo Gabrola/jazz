@@ -5,6 +5,47 @@ import { exactSignedI64 } from "./exact-integer.js";
 import { concatBytes, isValidUtf8 } from "../util.js";
 
 const textDecoder = new Utf8Decoder({ fatal: true });
+const textEncoder = new TextEncoder();
+const scratch8 = new Uint8Array(8);
+const scratch8View = new DataView(scratch8.buffer);
+
+/** Decode a little-endian signed 32-bit integer without materializing `bytes.buffer`. */
+export function readI32Le(bytes: Uint8Array): number {
+  if (bytes.length < 4) throw new RangeError("expected at least 4 bytes for i32");
+  return bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24);
+}
+
+/** Decode a little-endian unsigned 64-bit integer as a JS number without `DataView` or `BigInt` on the safe-integer path. */
+export function readU64LeAsNumber(bytes: Uint8Array): number {
+  if (bytes.length < 8) throw new RangeError("expected at least 8 bytes for u64");
+  const lo = (bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24)) >>> 0;
+  const hi = (bytes[4]! | (bytes[5]! << 8) | (bytes[6]! << 16) | (bytes[7]! << 24)) >>> 0;
+  if (hi < 0x200000) return hi * 0x100000000 + lo;
+  return Number((BigInt(hi) << 32n) | BigInt(lo));
+}
+
+/** Decode a little-endian unsigned 64-bit integer as `bigint` without materializing `bytes.buffer`. */
+export function readU64LeBigInt(bytes: Uint8Array): bigint {
+  if (bytes.length < 8) throw new RangeError("expected at least 8 bytes for u64");
+  const lo = (bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24)) >>> 0;
+  const hi = (bytes[4]! | (bytes[5]! << 8) | (bytes[6]! << 16) | (bytes[7]! << 24)) >>> 0;
+  return (BigInt(hi) << 32n) | BigInt(lo);
+}
+
+/** Decode a little-endian signed 64-bit integer as `bigint` without materializing `bytes.buffer`. */
+export function readI64LeBigInt(bytes: Uint8Array): bigint {
+  if (bytes.length < 8) throw new RangeError("expected at least 8 bytes for i64");
+  const lo = (bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24)) >>> 0;
+  const hi = bytes[4]! | (bytes[5]! << 8) | (bytes[6]! << 16) | (bytes[7]! << 24);
+  return (BigInt(hi) << 32n) + BigInt(lo);
+}
+
+/** Decode a little-endian IEEE-754 float64 without materializing `bytes.buffer`. */
+export function readF64Le(bytes: Uint8Array): number {
+  if (bytes.length < 8) throw new RangeError("expected at least 8 bytes for f64");
+  for (let i = 0; i < 8; i += 1) scratch8[i] = bytes[i]!;
+  return scratch8View.getFloat64(0, true);
+}
 
 export type ValueType = {
   tag: number;
@@ -703,17 +744,14 @@ export function encodeNativeColumnValue(
       throw new Error(`missing non-nullable value for ${column.name}`);
     }
     const encodedNull = encodeNativeNullValue(nullableType);
-    return column.sparse ? encodeNativePresentValue(encodedNull, nullableType) : encodedNull;
+    return column.sparse ? encodeNativePresentValue(encodedNull) : encodedNull;
   }
   let encoded = encodeNativeNonNullValue(column.column_type, value);
-  if (column.nullable) encoded = encodeNativePresentValue(encoded, logicalType);
-  return column.sparse ? encodeNativePresentValue(encoded, nullableType) : encoded;
+  if (column.nullable) encoded = encodeNativePresentValue(encoded);
+  return column.sparse ? encodeNativePresentValue(encoded) : encoded;
 }
 
-function encodeNativePresentValue(encoded: Uint8Array, inner: ValueType): Uint8Array {
-  if (nativeFixedValueSize(inner) == null) {
-    return concatBytes([Uint8Array.of(1), encoded]);
-  }
+function encodeNativePresentValue(encoded: Uint8Array): Uint8Array {
   const output = new Uint8Array(1 + encoded.length);
   output[0] = 1;
   output.set(encoded, 1);
@@ -733,7 +771,10 @@ function encodeNativeNonNullValue(type: ColumnType, value: Value): Uint8Array {
     case "Integer": {
       const integer = expectSignedI32(value);
       const bytes = new Uint8Array(4);
-      new DataView(bytes.buffer).setInt32(0, integer, true);
+      bytes[0] = integer & 0xff;
+      bytes[1] = (integer >>> 8) & 0xff;
+      bytes[2] = (integer >>> 16) & 0xff;
+      bytes[3] = (integer >>> 24) & 0xff;
       return bytes;
     }
     case "Timestamp": {
@@ -747,33 +788,49 @@ function encodeNativeNonNullValue(type: ColumnType, value: Value): Uint8Array {
           `Timestamp value must be a non-negative safe integer (dates before 1970 are not supported), got ${value.value}`,
         );
       }
+      const lo = value.value >>> 0;
+      const hi = Math.floor(value.value / 0x100000000) >>> 0;
       const bytes = new Uint8Array(8);
-      new DataView(bytes.buffer).setBigUint64(0, BigInt(value.value), true);
+      bytes[0] = lo & 0xff;
+      bytes[1] = (lo >>> 8) & 0xff;
+      bytes[2] = (lo >>> 16) & 0xff;
+      bytes[3] = (lo >>> 24) & 0xff;
+      bytes[4] = hi & 0xff;
+      bytes[5] = (hi >>> 8) & 0xff;
+      bytes[6] = (hi >>> 16) & 0xff;
+      bytes[7] = (hi >>> 24) & 0xff;
       return bytes;
     }
     case "BigInt": {
       const integer = expectSignedI64(value);
-      const bytes = new Uint8Array(8);
-      new DataView(bytes.buffer).setBigInt64(0, integer, true);
-      return bytes;
+      scratch8View.setBigInt64(0, integer, true);
+      return scratch8.slice();
     }
     case "Double": {
       if (value.type !== "Double") throw new Error("expected Double value");
-      const bytes = new Uint8Array(8);
-      new DataView(bytes.buffer).setFloat64(0, value.value, true);
-      return bytes;
+      scratch8View.setFloat64(0, value.value, true);
+      return scratch8.slice();
     }
     case "Text":
     case "Json":
-    case "Enum":
+    case "Enum": {
       if (value.type !== "Text") throw new Error(`expected ${type.type} value`);
-      return concatBytes([Uint8Array.of(0), new TextEncoder().encode(value.value)]);
+      const encoded = textEncoder.encode(value.value);
+      const bytes = new Uint8Array(1 + encoded.length);
+      bytes[0] = 0;
+      bytes.set(encoded, 1);
+      return bytes;
+    }
     case "Uuid":
       if (value.type !== "Uuid") throw new Error("expected Uuid value");
       return parseUuid(value.value);
-    case "Bytea":
+    case "Bytea": {
       if (value.type !== "Bytea") throw new Error("expected Bytea value");
-      return concatBytes([Uint8Array.of(0), value.value]);
+      const bytes = new Uint8Array(1 + value.value.length);
+      bytes[0] = 0;
+      bytes.set(value.value, 1);
+      return bytes;
+    }
     case "Array":
       if (value.type !== "Array") throw new Error("expected Array value");
       return encodeNativeArrayValue(type.element, value.value);
@@ -823,7 +880,10 @@ function encodeNativeArrayValue(elementType: ColumnType, values: readonly Value[
 
 export function encodeU32Le(value: number): Uint8Array {
   const bytes = new Uint8Array(4);
-  new DataView(bytes.buffer).setUint32(0, value, true);
+  bytes[0] = value & 0xff;
+  bytes[1] = (value >>> 8) & 0xff;
+  bytes[2] = (value >>> 16) & 0xff;
+  bytes[3] = (value >>> 24) & 0xff;
   return bytes;
 }
 
@@ -892,18 +952,17 @@ export function storageColumnTypeToValueType(type: ColumnType): ValueType {
 }
 
 function decodeBytes(type: ColumnType, bytes: Uint8Array): Value {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   switch (type.type) {
     case "Boolean":
       return { type: "Boolean", value: bytes[0] !== 0 };
     case "Integer":
-      return { type: "Integer", value: view.getInt32(0, true) };
+      return { type: "Integer", value: readI32Le(bytes) };
     case "BigInt":
-      return { type: "BigInt", value: view.getBigInt64(0, true) };
+      return { type: "BigInt", value: readI64LeBigInt(bytes) };
     case "Double":
-      return { type: "Double", value: view.getFloat64(0, true) };
+      return { type: "Double", value: readF64Le(bytes) };
     case "Timestamp":
-      return { type: "Timestamp", value: Number(view.getBigUint64(0, true)) };
+      return { type: "Timestamp", value: readU64LeAsNumber(bytes) };
     case "Text":
     case "Json":
     case "Enum":
@@ -938,8 +997,8 @@ function decodeRowValue(
     id = formatUuid(bytes.subarray(offset, offset + 16));
     offset += 16;
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const len = view.getUint32(offset, true);
+  if (offset + 4 > bytes.byteLength) throw new RangeError("invalid nested row length offset");
+  const len = readU32Le(bytes, offset);
   offset += 4;
   const raw = bytes.subarray(offset, offset + len);
   if (raw.byteLength !== len) throw new Error("invalid nested row value length");
@@ -992,10 +1051,9 @@ function decodeArrayElements<T>(
 }
 
 export function decodeNativeTimestamp(bytes: Uint8Array, _columnName?: string): number {
-  const raw = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true);
   // All public timestamps use Unix milliseconds. Packed HLCs stay in internal
   // version and transaction-ordering state and never cross this boundary.
-  return Number(raw);
+  return readU64LeAsNumber(bytes);
 }
 
 function formatUuid(bytes: Uint8Array): string {
@@ -1095,7 +1153,11 @@ function recordLayout(descriptor: DescriptorField[]): {
 
 function readU32Le(bytes: Uint8Array, offset: number): number {
   return (
-    bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
   );
 }
 

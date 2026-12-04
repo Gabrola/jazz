@@ -145,6 +145,11 @@ import {
   logicalStorageColumns,
   namedValues,
   nativeFixedValueSize,
+  readF64Le,
+  readI32Le,
+  readI64LeBigInt,
+  readU64LeAsNumber,
+  readU64LeBigInt,
   storageColumnTypeToValueType,
   storageColumnValueType,
   withValuesByColumn,
@@ -8014,28 +8019,27 @@ function decodeBytes(
   storageType?: ValueType,
   nestedRowCarrier: NestedRowCarrier = "full-record",
 ): Value {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   switch (type.type) {
     case "Boolean":
       return { type: "Boolean", value: bytes[0] !== 0 };
     case "Integer":
-      return { type: "Integer", value: view.getInt32(0, true) };
+      return { type: "Integer", value: readI32Le(bytes) };
     case "BigInt":
       return {
         type: "BigInt",
         value:
           nonNullableStorageType(storageType)?.tag === 3
-            ? view.getBigUint64(0, true)
-            : view.getBigInt64(0, true),
+            ? readU64LeBigInt(bytes)
+            : readI64LeBigInt(bytes),
       };
     case "Double":
-      return { type: "Double", value: view.getFloat64(0, true) };
+      return { type: "Double", value: readF64Le(bytes) };
     case "Timestamp":
       return {
         type: "Timestamp",
         // Current-row provenance and ordinary timestamp columns both cross the
         // public binding boundary as Unix milliseconds.
-        value: Number(view.getBigUint64(0, true)),
+        value: readU64LeAsNumber(bytes),
       };
     case "Text":
     case "Json":

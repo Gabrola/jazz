@@ -18,6 +18,9 @@ import { encodeRelationQueryPostcard, type RelExpr } from "../../ir.js";
 import type { ClientMigrations } from "../client-migrations.js";
 
 const fatalUtf8Decoder = new Utf8Decoder({ fatal: true });
+const textEncoder = new TextEncoder();
+const scratchF64Bytes = new Uint8Array(8);
+const scratchF64View = new DataView(scratchF64Bytes.buffer);
 
 export {
   createRecord,
@@ -66,7 +69,7 @@ export type NativeSelfSignedClientProof = {
 // the untrusted ingress first, so it must carry a harmless external placeholder
 // rather than the verified local-first/anonymous identity supplied by the
 // proof. The runtime keeps the real author separately for peer attribution.
-const SELF_SIGNED_OPEN_CONFIG_AUTHOR = new TextEncoder().encode(
+const SELF_SIGNED_OPEN_CONFIG_AUTHOR = textEncoder.encode(
   '["https://jazz.invalid","self-signed-open"]',
 );
 
@@ -667,9 +670,8 @@ export class PostcardWriter {
   }
 
   f64Le(value: number): void {
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setFloat64(0, value, true);
-    this.bytes(bytes, false);
+    scratchF64View.setFloat64(0, value, true);
+    this.bytes(scratchF64Bytes, false);
   }
 
   bool(value: boolean): void {
@@ -728,6 +730,25 @@ export class PostcardReader {
   constructor(private readonly bytesValue: Uint8Array) {}
 
   u64(): number {
+    if (this.offset >= this.bytesValue.length) throw new Error("postcard eof");
+    const b0 = this.bytesValue[this.offset++]!;
+    if ((b0 & 0x80) === 0) return b0;
+    let result = b0 & 0x7f;
+    let shift = 7;
+    for (let byteIndex = 1; byteIndex < 7; byteIndex += 1) {
+      const byte = this.readByte();
+      const payload = byte & 0x7f;
+      const weight = shift < 30 ? 1 << shift : 2 ** shift;
+      if ((byte & 0x80) === 0) {
+        if (payload === 0) {
+          throw new Error("postcard u64 is not minimally encoded");
+        }
+        return result + payload * weight;
+      }
+      result += payload * weight;
+      shift += 7;
+    }
+    this.offset -= 7;
     const value = this.readCanonicalU64();
     if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`postcard u64 exceeds Number.MAX_SAFE_INTEGER: ${value}`);
@@ -775,7 +796,8 @@ export class PostcardReader {
 
   f64Le(): number {
     const bytes = this.bytesOfLength(8);
-    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0, true);
+    for (let i = 0; i < 8; i += 1) scratchF64Bytes[i] = bytes[i]!;
+    return scratchF64View.getFloat64(0, true);
   }
 
   bytes(withLength = true): Uint8Array {
@@ -815,7 +837,11 @@ export class PostcardReader {
 
   readVec<T>(readItem: (reader: PostcardReader) => T): T[] {
     const length = this.u64();
-    return Array.from({ length }, () => readItem(this));
+    const result: T[] = [];
+    for (let index = 0; index < length; index += 1) {
+      result.push(readItem(this));
+    }
+    return result;
   }
 
   done(): boolean {
@@ -855,5 +881,5 @@ export function clientMigrationsBytes(migrations: ClientMigrations): Uint8Array 
 }
 
 export function utf8(value: string): Uint8Array {
-  return new TextEncoder().encode(value);
+  return textEncoder.encode(value);
 }
